@@ -12,6 +12,8 @@ RUN npm run build
 
 FROM node:22-alpine AS runtime
 ENV NODE_ENV=production
+# Allow remote TCP handshakes to finish before trying the next DNS address.
+ENV NODE_OPTIONS=--network-family-autoselection-attempt-timeout=2000
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force

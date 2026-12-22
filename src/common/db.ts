@@ -1,13 +1,14 @@
+import { postgresOptions } from './postgres.js';
 import pg, { type PoolClient } from 'pg';
 import { config } from './config.js';
 
 const { Pool } = pg;
 
 export const db = new Pool({
-  connectionString: config.DATABASE_URL,
   max: 20,
   idleTimeoutMillis: 30_000,
   connectionTimeoutMillis: 5_000,
+  ...postgresOptions(config.DATABASE_URL),
   application_name: 'tomato-live',
 });
 

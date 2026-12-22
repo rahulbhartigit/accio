@@ -1,10 +1,10 @@
 import type { Role } from '../../common/auth.js';
 import { db } from '../../common/db.js';
 import { AppError } from '../../common/errors.js';
-import type { DelayReason, DispatchState, OrderStatus, PaymentStatus } from '../../common/types.js';
+import type { DispatchState, OrderStatus, PaymentStatus } from '../../common/types.js';
 import { computeEta } from '../locations/eta.js';
 import { getActiveRiderPosition } from '../locations/service.js';
-import { classifyOrderDelay, type DelayClassification } from './delay-classifier.js';
+import { classifyOrderDelay } from './delay-classifier.js';
 
 export interface SupportToolContext {
   callerId: string;
@@ -26,7 +26,6 @@ interface OrderFullRow {
   dropoff_lat: number;
   dropoff_lng: number;
   eta_minutes: number | null;
-  cancelled_reason: string | null;
   created_at: Date;
   updated_at: Date;
   accepted_at: Date | null;
@@ -36,11 +35,17 @@ interface OrderFullRow {
   delivered_at: Date | null;
   cancelled_at: Date | null;
   prep_eta_minutes: number;
+  expired_offers: number;
+  active_offers: number;
 }
 
 async function loadAuthorizedOrder(orderId: string, ctx: SupportToolContext): Promise<OrderFullRow | null> {
   const { rows } = await db.query<OrderFullRow>(
-    `SELECT o.*, r.prep_eta_minutes
+    `SELECT o.*, r.prep_eta_minutes,
+            (SELECT count(*)::int FROM offers WHERE order_id = o.id
+               AND (status = 'EXPIRED' OR (status = 'CREATED' AND expires_at <= NOW()))) AS expired_offers,
+            (SELECT count(*)::int FROM offers WHERE order_id = o.id
+               AND status = 'CREATED' AND expires_at > NOW()) AS active_offers
      FROM orders o
      JOIN restaurants r ON r.id = o.restaurant_id
      WHERE o.id = $1`,
@@ -55,9 +60,7 @@ async function loadAuthorizedOrder(orderId: string, ctx: SupportToolContext): Pr
   return order;
 }
 
-export async function toolGetOrderStatus(orderId: string, ctx: SupportToolContext) {
-  const order = await loadAuthorizedOrder(orderId, ctx);
-  if (!order) return { found: false as const };
+function toolGetOrderStatus(order: OrderFullRow) {
   return {
     found: true as const,
     id: order.id,
@@ -67,7 +70,6 @@ export async function toolGetOrderStatus(orderId: string, ctx: SupportToolContex
     total: order.total,
     currency: order.currency,
     assigned_rider_id: order.assigned_rider_id,
-    cancelled_reason: order.cancelled_reason,
     created_at: order.created_at.toISOString(),
     updated_at: order.updated_at.toISOString(),
     delivered_at: order.delivered_at?.toISOString() ?? null,
@@ -79,6 +81,10 @@ export async function toolGetRiderLocationAndEta(orderId: string, ctx: SupportTo
   const order = await loadAuthorizedOrder(orderId, ctx);
   if (!order) return { found: false as const };
 
+  return riderLocationAndEta(order);
+}
+
+async function riderLocationAndEta(order: OrderFullRow) {
   const riderPos = await getActiveRiderPosition(order).catch(() => null);
 
   const eta = computeEta({
@@ -105,77 +111,42 @@ export async function toolGetRiderLocationAndEta(orderId: string, ctx: SupportTo
   };
 }
 
-export async function toolGetOrderTimeline(orderId: string, ctx: SupportToolContext) {
-  const order = await loadAuthorizedOrder(orderId, ctx);
-  if (!order) return { found: false as const };
-
-  const [historyRes, offersRes] = await Promise.all([
-    db.query<{ from_status: OrderStatus | null; to_status: OrderStatus; actor_role: string; created_at: Date }>(
-      `SELECT from_status, to_status, actor_role, created_at
-       FROM order_status_history
-       WHERE order_id = $1
-       ORDER BY created_at ASC`,
-      [orderId],
-    ),
-    db.query<{ status: string; count: string }>(
-      `SELECT status, COUNT(*)::text AS count
-       FROM offers
-       WHERE order_id = $1
-       GROUP BY status`,
-      [orderId],
-    ),
-  ]);
-
-  let activeOffers = 0;
-  let expiredOffers = 0;
-  for (const row of offersRes.rows) {
-    if (row.status === 'CREATED') activeOffers = Number(row.count);
-    if (row.status === 'EXPIRED') expiredOffers = Number(row.count);
-  }
-
+function toolGetOrderTimeline(order: OrderFullRow) {
   return {
-    found: true as const,
-    events: historyRes.rows.map((row) => ({
-      from_status: row.from_status,
-      to_status: row.to_status,
-      actor_role: row.actor_role,
-      at: row.created_at.toISOString(),
-    })),
-    active_offers_count: activeOffers,
-    expired_offers_count: expiredOffers,
+    ready_at: order.ready_at?.toISOString() ?? null,
+    picked_up_at: order.picked_up_at?.toISOString() ?? null,
+    delivered_at: order.delivered_at?.toISOString() ?? null,
+    active_offers_count: order.active_offers,
+    expired_offers_count: order.expired_offers,
   };
 }
 
-export async function toolGetDelaySignals(
-  orderId: string,
-  ctx: SupportToolContext,
-): Promise<{ found: false } | ({ found: true; classification: DelayClassification; expired_offers_count: number; reason: DelayReason })> {
-  const order = await loadAuthorizedOrder(orderId, ctx);
-  if (!order) return { found: false };
-
-  const [expiredRes, riderPos] = await Promise.all([
-    db.query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count FROM offers WHERE order_id = $1 AND status = 'EXPIRED'`,
-      [orderId],
-    ),
-    getActiveRiderPosition(order).catch(() => null),
-  ]);
-
-  const expiredOffersCount = Number(expiredRes.rows[0]?.count ?? 0);
-  const classification = classifyOrderDelay({
+function toolGetDelaySignals(order: OrderFullRow, riderOnline: boolean | null) {
+  return classifyOrderDelay({
     status: order.status,
     paymentStatus: order.payment_status,
     dispatchState: order.dispatch_state,
     assignedRiderId: order.assigned_rider_id,
     prepEtaMinutes: order.prep_eta_minutes,
-    expiredOffersCount,
-    riderOnline: riderPos ? riderPos.online : null,
+    expiredOffersCount: order.expired_offers,
+    riderOnline,
     createdAt: order.created_at,
     acceptedAt: order.accepted_at,
     readyAt: order.ready_at,
     assignedAt: order.assigned_at,
     pickedUpAt: order.picked_up_at,
   });
+}
+
+// All four tools share one authorized order snapshot and one rider lookup.
+// A transition between independent reads must never mix status and delay facts.
+export async function getSupportFacts(orderId: string, ctx: SupportToolContext) {
+  const order = await loadAuthorizedOrder(orderId, ctx);
+  if (!order) return null;
+  const status = toolGetOrderStatus(order);
+  const timeline = toolGetOrderTimeline(order);
+  const eta = await riderLocationAndEta(order);
+  const classification = toolGetDelaySignals(order, eta.rider_online);
 
   // Persist classification for ops auditing
   await db.query(
@@ -184,10 +155,5 @@ export async function toolGetDelaySignals(
     [orderId, classification.primaryReason, classification.confidence, JSON.stringify(classification.evidence)],
   ).catch((error) => console.error('Failed to persist delay classification', { orderId, error }));
 
-  return {
-    found: true,
-    classification,
-    expired_offers_count: expiredOffersCount,
-    reason: classification.primaryReason,
-  };
+  return { status, timeline, eta, delayReason: classification.primaryReason };
 }

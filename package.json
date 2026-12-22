@@ -19,7 +19,9 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
-    "smoke": "sh scripts/smoke.sh"
+    "smoke": "sh scripts/smoke.sh",
+    "test:services": "docker compose -f compose.test.yml up -d --wait && DATABASE_URL=postgresql://tomato:tomato@127.0.0.1:55432/tomato_test DOTENV_CONFIG_PATH=/dev/null npm run migrate",
+    "test:stop": "docker compose -f compose.test.yml down"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.2",

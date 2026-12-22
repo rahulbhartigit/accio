@@ -1,9 +1,10 @@
+import { postgresOptions } from '../src/common/postgres.js';
 import { readdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import pg from 'pg';
 import { config } from '../src/common/config.js';
 
-const pool = new pg.Pool({ connectionString: config.DATABASE_URL, max: 2 });
+const pool = new pg.Pool({ ...postgresOptions(config.DATABASE_URL, true), max: 1 });
 
 async function migrate(): Promise<void> {
   const client = await pool.connect();

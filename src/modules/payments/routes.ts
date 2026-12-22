@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { processPaymentWebhook } from './service.js';
 import { verifyWebhookSignature } from './signature.js';
 
-const webhookBodySchema = z.object({
+export const webhookBodySchema = z.object({
   id: z.string().trim().min(1).max(256),
   type: z.string().trim().min(1).max(128),
   data: z.object({
@@ -25,6 +25,9 @@ export async function registerPaymentRoutes(app: FastifyInstance): Promise<void>
       config: { rateLimit: false },
       schema: {
         tags: ['payments'],
+        response: { 200: z.object({
+          received: z.literal(true), status: z.enum(['applied', 'duplicate', 'ignored']),
+        }) },
         summary: 'Verify HMAC-SHA256 payment webhook and mark order paid idempotently',
       },
     }, async (request) => {

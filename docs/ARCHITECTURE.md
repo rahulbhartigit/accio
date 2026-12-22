@@ -1,6 +1,6 @@
 # Architecture — Tomato Live
 
-One modular TypeScript codebase, one Docker image, two runtime processes (`api` and `worker`), backed by PostgreSQL 16 and Redis 7, behind Caddy TLS termination on AWS EC2.
+One modular TypeScript codebase, one Docker image, two runtime processes (`api` and `worker`), backed by Docker PostgreSQL during development and Neon PostgreSQL on deployment. Each environment has separate Redis storage.
 
 ## 1. Module Boundaries
 
@@ -36,9 +36,9 @@ graph TD
     Orders -->|enqueue dispatch-order| Redis[(Redis 7<br/>GEO / ZSET / PubSub / Streams / BullMQ)]
     Locations -->|GEOADD + ZADD + publish| Redis
     Tracking -->|SUBSCRIBE + XRANGE| Redis
-    Support -->|Converse / generateContent| LLM[AWS Bedrock / Gemini API<br/>+ Fallback]
+    Support -->|tool selection| LLM[Gemini API<br/>+ Fallback]
 
-    Orders --> PG[(PostgreSQL 16<br/>Source of Truth)]
+    Orders --> PG[(PostgreSQL<br/>Source of Truth)]
     Payments --> PG
     Auth --> PG
     Eval --> PG
@@ -239,7 +239,8 @@ tomato-live/
 | `HOST` | `0.0.0.0` | No | Bind host |
 | `NODE_ENV` | `development` | Yes (`production`) | Runtime mode |
 | `LOG_LEVEL` | `info` | No | Pino log level |
-| `DATABASE_URL` | — | **Yes** | Postgres connection URI |
+| `DATABASE_URL` | — | **Yes** | Local PostgreSQL URL for host commands. Compose uses the internal PostgreSQL service. |
+| `NEON_DATABASE_URL` | — | Deployment only | Pooled Neon URL mapped to the runtime database URL by the deployment override. Migrations derive the direct endpoint. |
 | `REDIS_URL` | — | **Yes** | Redis connection URI |
 | `JWT_SECRET` | — | **Yes** (min 32 chars) | HS256 signing key |
 | `JWT_EXPIRES_IN` | `24h` | No | JWT TTL |
@@ -258,7 +259,7 @@ tomato-live/
 | `RESTAURANT_PREP_ETA_MIN` | `10` | No | Prep estimate added to ETA before `READY` |
 | `SWEEPER_INTERVAL_MS` | `5000` | No | Safety-net DB sweep period |
 | `LOCATION_HISTORY_SAMPLE_SECONDS` | `30` | No | Sampling window for Postgres history writes |
-| `LLM_PROVIDER` | `none` | No (`bedrock` or `gemini`) | AI support backend (`none` = deterministic fallback) |
+| `LLM_PROVIDER` | `none` | No (`bedrock` or `gemini`) | Gemini tool selection. Both `none` and the reserved `bedrock` setting use fallback. |
 | `BEDROCK_REGION` | `us-east-1` | If `bedrock` | AWS Bedrock region |
 | `BEDROCK_MODEL_ID` | `amazon.nova-lite-v1:0` | If `bedrock` | Bedrock Converse model ID |
 | `GEMINI_API_KEY` | — | If `gemini` | Google AI Studio API key |

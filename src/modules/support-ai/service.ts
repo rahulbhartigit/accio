@@ -3,24 +3,11 @@ import { db } from '../../common/db.js';
 import { AppError } from '../../common/errors.js';
 import type { DelayReason } from '../../common/types.js';
 import { countOnlineRiders } from '../locations/service.js';
-import { generateSupportAnswer, type GroundedSupportSnapshot, type SupportMode } from './llm-provider.js';
-import {
-  toolGetDelaySignals,
-  toolGetOrderStatus,
-  toolGetOrderTimeline,
-  toolGetRiderLocationAndEta,
-} from './tools.js';
+import { generateSupportAnswer, type GroundedSupportSnapshot } from './llm-provider.js';
+import type { SupportAskResponse } from './schemas.js';
+import { getSupportFacts } from './tools.js';
 
 const UUID_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
-
-export interface SupportAskResponse {
-  order_id: string | null;
-  answer: string;
-  grounded_data: Record<string, unknown>;
-  tools_used: string[];
-  delay_reason: DelayReason;
-  mode: SupportMode;
-}
 
 export async function askSupport(
   callerId: string,
@@ -44,44 +31,22 @@ export async function askSupport(
     }
   }
 
-  if (!resolvedOrderId) {
-    const snapshot: GroundedSupportSnapshot = { found: false, orderId: null };
-    const { answer, mode } = await generateSupportAnswer(question, snapshot);
-    return {
-      order_id: null,
-      answer,
-      grounded_data: { found: false },
-      tools_used: [],
-      delay_reason: 'NONE',
-      mode,
-    };
-  }
-
-  const toolsUsed = ['get_order_status'];
-  const statusRes = await toolGetOrderStatus(resolvedOrderId, ctx);
-  if (!statusRes.found) {
+  const facts = resolvedOrderId ? await getSupportFacts(resolvedOrderId, ctx) : null;
+  if (!facts) {
     const snapshot: GroundedSupportSnapshot = { found: false, orderId: resolvedOrderId };
     const { answer, mode } = await generateSupportAnswer(question, snapshot);
     return {
       order_id: resolvedOrderId,
       answer,
       grounded_data: { found: false },
-      tools_used: toolsUsed,
+      tools_used: resolvedOrderId ? ['get_order_status'] : [],
       delay_reason: 'NONE',
       mode,
     };
   }
 
-  toolsUsed.push('get_rider_location_and_eta', 'get_order_timeline', 'get_delay_signals');
-  const [etaRes, timelineRes, delayRes] = await Promise.all([
-    toolGetRiderLocationAndEta(resolvedOrderId, ctx),
-    toolGetOrderTimeline(resolvedOrderId, ctx),
-    toolGetDelaySignals(resolvedOrderId, ctx),
-  ]);
-
-  const delayReason: DelayReason = delayRes.found ? delayRes.reason : 'NONE';
-  const expiredOffersCount = timelineRes.found ? timelineRes.expired_offers_count : 0;
-
+  const { status: statusRes, eta: etaRes, timeline, delayReason } = facts;
+  const expiredOffersCount = timeline.expired_offers_count;
   const snapshot: GroundedSupportSnapshot = {
     found: true,
     orderId: resolvedOrderId,
@@ -89,12 +54,11 @@ export async function askSupport(
     paymentStatus: statusRes.payment_status,
     dispatchState: statusRes.dispatch_state,
     assignedRiderId: statusRes.assigned_rider_id,
-    riderOnline: etaRes.found ? etaRes.rider_online : null,
-    etaMinutes: etaRes.found ? etaRes.eta_minutes : null,
+    riderOnline: etaRes.rider_online,
+    etaMinutes: etaRes.eta_minutes,
     expiredOffersCount,
     delayReason,
-    deliveredAt: statusRes.delivered_at,
-    cancelledReason: statusRes.cancelled_reason,
+    deliveredAt: timeline.delivered_at,
   };
 
   const { answer, mode } = await generateSupportAnswer(question, snapshot);
@@ -106,12 +70,12 @@ export async function askSupport(
       status: statusRes.status,
       payment_status: statusRes.payment_status,
       dispatch_state: statusRes.dispatch_state,
-      eta_minutes: etaRes.found ? etaRes.eta_minutes : null,
-      rider_online: etaRes.found ? etaRes.rider_online : null,
+      eta_minutes: etaRes.eta_minutes,
+      rider_online: etaRes.rider_online,
       expired_offers_count: expiredOffersCount,
       delay_reason: delayReason,
     },
-    tools_used: toolsUsed,
+    tools_used: ['get_order_status', 'get_rider_location_and_eta', 'get_order_timeline', 'get_delay_signals'],
     delay_reason: delayReason,
     mode,
   };

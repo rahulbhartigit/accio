@@ -2,9 +2,9 @@
 
 **Target:** Single **AWS Free Tier EC2** instance (`t3.micro` or `t2.micro`, Ubuntu 24.04 LTS, 20–30 GiB gp3 EBS, **2 GiB swap file** to guard against 1 GiB RAM spikes) running **Docker Compose** with:
 - `caddy` (automatic HTTPS via Let's Encrypt, SSE `flush_interval -1`)
-- `api` (Fastify API process, `node dist/server.js`)
-- `worker` (BullMQ dispatch worker + 5s sweeper + history flusher, `node dist/worker.js`)
-- `postgres` (`postgres:16-alpine`, persistent named volume)
+- `api` (Fastify API process, `node dist/src/server.js`)
+- `worker` (BullMQ dispatch worker + 5s sweeper + history flusher, `node dist/src/worker.js`)
+- Neon PostgreSQL on a managed endpoint in the same region as the application where possible
 - `redis` (`redis:7-alpine`, `appendonly yes`, `maxmemory 128mb`, `maxmemory-policy noeviction`!)
 
 *(Critical Redis note: **`noeviction`** is mandatory for BullMQ! Never use `allkeys-lru` on a Redis instance hosting queues, or Redis could evict active jobs under memory pressure.)*
@@ -49,7 +49,7 @@
 |---|---|---|
 | OS Swap | 2 GiB swapfile (`/swapfile`, `swappiness=10`) | Prevents OOM kill during `docker build` or burst load |
 | Docker builds | Prefer building image on GitHub Actions or laptop (or `NODE_OPTIONS=--max-old-space-size=512` if building on EC2) | `tsc` + `npm ci` spikes RAM |
-| Postgres 16 | `shared_buffers=128MB`, `work_mem=4MB`, `max_connections=60` | Fits comfortably in ~180 MB RAM |
+| Neon PostgreSQL | Pooled application URL | No PostgreSQL container required on the application host |
 | Redis 7 | `--maxmemory 128mb --maxmemory-policy noeviction --appendonly yes` | Protects BullMQ keys & bounds RAM |
 | Node `api` | `NODE_OPTIONS=--max-old-space-size=256`, container mem limit `320m` | Keeps heap predictable |
 | Node `worker` | `NODE_OPTIONS=--max-old-space-size=192`, container mem limit `256m` | Keeps heap predictable |
@@ -59,12 +59,15 @@
 
 ## 4. Migrations & Startup Order
 
-1. `migrate` one-shot service (or `api` startup step guarded by Postgres advisory lock): runs `node dist/scripts/migrate.js`, applying `migrations/001_init.sql` (tracked in `schema_migrations` table, idempotent).
-2. `docker-compose.yml` healthcheck dependencies:
-   - `postgres` (`pg_isready`) + `redis` (`redis-cli ping`) start first.
-   - `migrate` completes with exit code `0`.
-   - `api` & `worker` start after `migrate`, `postgres`, `redis` are healthy.
-3. `caddy` fronts `api:3000`.
+Use a recent Docker Compose release supporting `!reset`. On the deployment host, create a private `.env.deployment` with the settings below. Verify the intended Neon branch and choose production secrets. Keep this file outside Git.
+
+```sh
+docker compose --env-file .env.deployment -p tomato-deploy -f docker-compose.yml -f compose.neon.yml up -d --build --wait
+```
+
+1. The override disables local PostgreSQL, removes the Redis host port and maps `NEON_DATABASE_URL` to `DATABASE_URL` for all three Node services.
+2. Migrations derive the direct endpoint for the same branch, apply outstanding SQL files and record them in `schema_migrations`. The API and worker use the pooled endpoint with verified TLS.
+3. The API and worker wait for successful migration and healthy Redis. Use a reverse proxy on the same network or the loopback API port on the deployment host.
 
 ## 5. Health & Readiness Endpoints
 
@@ -81,16 +84,16 @@ HOST=0.0.0.0
 PUBLIC_DOMAIN=<your-elastic-ip-dashed>.sslip.io
 LOG_LEVEL=info
 
-DATABASE_URL=postgresql://tomato:<strong-pass>@postgres:5432/tomato
-REDIS_URL=redis://redis:6379
+NEON_DATABASE_URL=<pooled-Neon-connection-string>
+REDIS_URL=redis://redis:6379/1
 
 JWT_SECRET=<random-64-hex-chars>
 JWT_EXPIRES_IN=24h
 
-# Exact brief-required test hook values:
-PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test
+# Use the evaluation secret only in an isolated evaluation environment.
+PAYMENT_WEBHOOK_SECRET=<private-webhook-secret>
 WEBHOOK_TOLERANCE_SECONDS=300
-ENABLE_EVAL_ENDPOINTS=true
+ENABLE_EVAL_ENDPOINTS=false
 
 RUN_WORKER_IN_PROCESS=false
 OFFER_TTL_SECONDS=30
@@ -105,14 +108,10 @@ RESTAURANT_PREP_ETA_MIN=10
 SWEEPER_INTERVAL_MS=5000
 LOCATION_HISTORY_SAMPLE_SECONDS=30
 
-# AI Support (prefer EC2 IAM Role + Bedrock!)
-LLM_PROVIDER=bedrock
-BEDROCK_REGION=us-east-1
-BEDROCK_MODEL_ID=amazon.nova-lite-v1:0
-# Optional alternative if using Google AI Studio key:
-# LLM_PROVIDER=gemini
-# GEMINI_API_KEY=<key>
-# GEMINI_MODEL=gemini-3.5-flash-lite
+# Use none for deterministic offline support
+LLM_PROVIDER=gemini
+GEMINI_API_KEY=<key>
+GEMINI_MODEL=gemini-3.5-flash-lite
 LLM_TIMEOUT_MS=8000
 
 # Bonus: Rate Limiting
@@ -123,18 +122,13 @@ RATE_LIMIT_SUPPORT_PER_MIN=20
 CORS_ORIGIN=*
 ```
 
-## 7. IAM Role for Bedrock (No Static Keys)
+## 7. Provider configuration
 
-Attach an EC2 Instance Profile with inline policy granting **only**:
-- Action: `bedrock:InvokeModel`, `bedrock:InvokeModelWithResponseStream`
-- Resource: `arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-lite-v1:0`
-*(Verify model access is enabled in AWS Console -> Bedrock -> Model access before Stage 4!)*
+Gemini selects the relevant support tool. The application constructs factual answers locally. The Bedrock adapter remains optional and unimplemented.
 
-## 8. Free-Tier Cold-Start / Sleep Risk & Mitigation
+## 8. Compute usage
 
-Unlike Render/Railway free tiers, **EC2 does NOT sleep on idle** — huge advantage for automated grading! Only risks:
-- **Free tier CPU burst credits (`t2.micro`/`t3.micro`):** fine for 5 days; keep log level at `info`, disable verbose SQL logging.
-- **Keep-alive:** run `scripts/smoke.sh` right before submission to verify containers are healthy, disk > 20% free, TLS cert valid, and Bedrock IAM works.
+The five-second worker sweep and API readiness checks keep Neon active. Monitor compute use on long-running deployments. The default development stack queries Docker PostgreSQL exclusively. See [Neon plans and idle suspension](https://neon.com/docs/introduction/plans).
 
 ## 9. Repository & README Deliverables
 

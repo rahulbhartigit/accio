@@ -1,3 +1,4 @@
+import { postgresOptions } from '../../src/common/postgres.js';
 import pg from 'pg';
 
 export class TrackingSample {
@@ -53,7 +54,7 @@ export class DatabaseCheck {
   currentLoad = 0;
 
   constructor(connectionString: string, private readonly riderIds: string[]) {
-    this.pool = new pg.Pool({ connectionString, max: 1, connectionTimeoutMillis: 5000, query_timeout: 10000 });
+    this.pool = new pg.Pool({ max: 1, connectionTimeoutMillis: 5000, ...postgresOptions(connectionString), query_timeout: 10000 });
   }
 
   async sample() {

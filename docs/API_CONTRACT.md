@@ -221,14 +221,25 @@ Must include **`id`**, **`status`**, and **`total`** (exact brief requirement).
 - `200`:
   ```json
   {
-    "order_id": "uuid | null",
-    "answer": "Your order is currently READY...",
-    "grounded_data": { "status": "READY", "eta_minutes": 6.5, "delay_reason": "NO_RIDER_AVAILABLE" },
-    "tools_used": ["get_order_status", "get_rider_location_and_eta", "get_delay_signals"],
+    "order_id": "b7885b74-ec20-445d-89ca-476a6ed0b21c",
+    "answer": "Order b7885b74-ec20-445d-89ca-476a6ed0b21c is READY. NO_RIDER_AVAILABLE. A rider has yet to accept the order. Payment status is SUCCEEDED. We are looking for a rider. 2 offers have expired. Estimated arrival in 6.5 minutes.",
+    "grounded_data": {
+      "found": true,
+      "status": "READY",
+      "payment_status": "SUCCEEDED",
+      "dispatch_state": "ESCALATED",
+      "eta_minutes": 6.5,
+      "rider_online": null,
+      "expired_offers_count": 2,
+      "delay_reason": "NO_RIDER_AVAILABLE"
+    },
+    "tools_used": ["get_order_status", "get_rider_location_and_eta", "get_order_timeline", "get_delay_signals"],
     "delay_reason": "NO_RIDER_AVAILABLE",
-    "mode": "bedrock" | "gemini" | "fallback"
+    "mode": "gemini"
   }
   ```
+- Gemini chooses which facts to emphasize. The server renders the answer from authorized data. `mode` is `fallback` for missing orders, unavailable providers or invalid selections.
+- If the order is missing, `grounded_data` contains only `{"found": false}`. Without an explicit ID, the server checks for a UUID in the question and then the customer's most recent order.
 - Errors: `400`, `401`, `403` (customer asking about someone else's order), `429`.
 
 #### `GET /api/admin/orders/:id/delays` (Role: `admin`)

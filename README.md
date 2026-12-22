@@ -1,25 +1,35 @@
 # Tomato Live
 
-Backend for restaurant order dispatch and live rider tracking. Built with Node 22, TypeScript (strict), Fastify 5, Zod, PostgreSQL 16, Redis 7, and BullMQ.
+Backend for restaurant order dispatch and live rider tracking. Built with Node 22, TypeScript (strict), Fastify 5, Zod, PostgreSQL, Redis 7, and BullMQ.
 
 ## Architecture
 
 - **API process (`src/server.ts`)**: auth, orders & strict state machine, raw-body HMAC payment webhooks, Redis GEO location ingestion, SSE tracking hub (multiplexed Redis subscriber with `Last-Event-ID` resume), grounded AI support, admin metrics/delays, flag-gated eval actor hook, and Redis-backed rate limiting (bonus B1).
 - **Worker process (`src/worker.ts`)**: BullMQ `dispatch-order` and `offer-timeout` processors plus a 5s Postgres safety sweeper (overdue offers, orphaned `READY` orders, offline rider cleanup, sampled location history flushing).
-- **Source of truth**: PostgreSQL 16 enforces double-assignment prevention, capacity bounds (`CHECK (active_load >= 0 AND active_load <= capacity)`), partial unique indexes, idempotency keys, and webhook replay protection.
+- **Source of truth**: PostgreSQL enforces double-assignment prevention, capacity bounds (`CHECK (active_load >= 0 AND active_load <= capacity)`), partial unique indexes, idempotency keys, and webhook replay protection.
 
-## Local Setup
+## Local development
+
+Use Node 22 and Docker Compose. For a new checkout, copy `.env.example` to `.env` and set a private `JWT_SECRET` of at least 32 characters. Leave `NEON_DATABASE_URL` blank for local work.
 
 ```sh
-cp .env.example .env
-docker compose up --build -d
+docker compose up -d --build --wait
+sh scripts/smoke.sh
 ```
 
-Services started by Compose:
-- API: `http://localhost:3000` (Swagger UI at `/docs`, OpenAPI JSON at `/docs/json`, probes at `/health` and `/ready`)
-- Worker: BullMQ dispatch worker + 5s sweeper
-- Postgres 16: `localhost:5433`
-- Redis 7: `localhost:6381`
+The API serves [Swagger UI](http://localhost:3000/docs), OpenAPI at `/docs/json` and probes at `/health` and `/ready`. Compose waits for PostgreSQL before migrating, then starts the API and worker. The named `postgres_data` volume preserves development orders across restarts.
+
+| Environment | PostgreSQL | Redis |
+|---|---|---|
+| Development | Docker database `tomato`, host port 5433 | Local port 6381, database 0 |
+| Tests and simulator | Disposable `tomato_test`, host port 55432 | Separate server on port 56379 |
+| Deployment | Pooled Neon endpoint, direct endpoint for migrations | Deployment server, database 1 |
+
+Host commands such as `npm run dev` and `npm run migrate` use the local `DATABASE_URL` in `.env`. Compose uses its internal service names. Neither local workflow polls Neon.
+
+## Neon deployment
+
+Use the [deployment instructions](docs/DEPLOYMENT_PLAN.md#4-migrations--startup-order) on the deployment host. The explicit `compose.neon.yml` override maps the private `NEON_DATABASE_URL` to the application and disables local PostgreSQL. The deployment worker checks PostgreSQL every five seconds, so budget for active Neon compute while it runs. No records are copied between environments.
 
 ## Key Endpoints
 
@@ -30,7 +40,7 @@ Services started by Compose:
 - `GET /api/riders/:id/offers` (exact `{"offers": [{"offer_id", "order_id"}]}`)
 - `POST /api/riders/:id/offers/:offerId/accept`, `POST /api/riders/:id/offers/:offerId/decline`
 - `GET /api/orders/:id/track` (SSE; customer owner or admin; Bearer or `?token=`)
-- `POST /api/support/ask` (grounded tool outputs; `LLM_PROVIDER=none|gemini|bedrock` with deterministic fallback)
+- `POST /api/support/ask` (Gemini selects the most relevant tool. Server-side facts supply the answer. Use `LLM_PROVIDER=none` for offline answers)
 - `GET /api/admin/orders/:id/delays`, `GET /api/admin/metrics/dispatch`
 - `POST /api/eval/actors` (enabled only when `ENABLE_EVAL_ENDPOINTS=true`, else `404`)
 
@@ -41,19 +51,34 @@ npm ci
 npm run lint
 npm run typecheck
 npm run build
+npm run test:services
 npm test
-sh scripts/smoke.sh
+npm run test:stop
 ```
 
-Run the simulator on an isolated evaluation stack. The simulator creates synthetic actors and orders. Other online riders near the test location can receive offers, including riders from a previous smoke test. Allow 60 seconds of inactivity between runs or use fresh test storage.
+Vitest ignores the application database, Redis URL and Gemini credentials. The test stack uses disposable PostgreSQL 16 and Redis 7 on loopback ports 55432 and 56379. CI can set `TEST_DATABASE_URL` and `TEST_REDIS_URL` for dedicated, migrated test services. Never point those variables at the application. The integration tests create and remove rows and process queued jobs.
+
+### Isolated simulator
+
+Start fresh test services, then run these commands in a separate terminal. The embedded worker is only for this isolated local evaluation. Stop it with Ctrl+C before using the test services for Vitest.
 
 ```sh
-ENABLE_EVAL_ENDPOINTS=true docker compose up -d --wait api worker
-npm run simulator -- --base-url http://127.0.0.1:3000 --orders 300 --riders 100 --duration-sec 120
-ENABLE_EVAL_ENDPOINTS=false docker compose up -d --wait api
+npm run test:services
+export DOTENV_CONFIG_PATH=/dev/null ENABLE_EVAL_ENDPOINTS=true RUN_WORKER_IN_PROCESS=true
+export DATABASE_URL=postgresql://tomato:tomato@127.0.0.1:55432/tomato_test
+export REDIS_URL=redis://127.0.0.1:56379 HOST=127.0.0.1 PORT=3300 LLM_PROVIDER=none
+npm start
 ```
 
-For a full smoke flow, run `CHECK_FLOW=true sh scripts/smoke.sh` while evaluation is enabled. To check simulator results against PostgreSQL, export the target stack's `DATABASE_URL` and append `--verify-db` to the simulator command. The HTTP-only mode works without database credentials.
+In another terminal, choose a full smoke flow or the simulator. Start with fresh test services between runs so previous riders cannot receive offers.
+
+```sh
+BASE_URL=http://127.0.0.1:3300 CHECK_FLOW=true sh scripts/smoke.sh
+# Or, on a fresh evaluation stack
+DATABASE_URL=postgresql://tomato:tomato@127.0.0.1:55432/tomato_test npm run simulator -- --base-url http://127.0.0.1:3300 --orders 300 --riders 100 --duration-sec 120 --verify-db
+```
+
+Run `npm run test:stop` after stopping the evaluation server. The HTTP-only simulator omits `--verify-db` and needs no database credentials.
 
 Each rider polls offers every 1.5 seconds and sends GPS updates every 5 seconds. Delivery spans pickup, halfway and dropoff updates. After order creation ends, the simulator allows up to 75 seconds for pending deliveries. Adjust this with `--drain-sec` for smaller fleets. Check `SIMULATOR_SUMMARY.passed` and the process exit code. Unexpected rate limits, failed requests, unfinished orders, tracking failures and invariant violations fail the run.
 

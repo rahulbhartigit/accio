@@ -36,6 +36,40 @@ describe('M0 walking skeleton (real Postgres and Redis)', () => {
     expect(specification.json().paths['/health']).toBeDefined();
   });
 
+  it('documents security, required headers, raw webhook JSON, SSE, admin responses and errors', async () => {
+    const { paths, components } = (await app.inject({ method: 'GET', url: '/docs/json' })).json();
+    expect(components.securitySchemes.BearerAuth.scheme).toBe('bearer');
+    expect(paths['/api/auth/register'].post.security ?? []).toEqual([]);
+    const create = paths['/api/orders'].post;
+    expect(create.security).toEqual([{ BearerAuth: [] }]);
+    expect(create.parameters).toContainEqual(expect.objectContaining({
+      in: 'header', name: 'Idempotency-Key', required: true,
+    }));
+    expect(create.responses['409'].content['application/json'].schema.$ref).toBe('#/components/schemas/ErrorResponse');
+    expect(components.schemas.ErrorResponse.properties.error.required).toContain('request_id');
+    expect(create.responses['201'].headers['Idempotency-Replayed']).toBeDefined();
+    const webhook = paths['/api/payments/webhook'].post;
+    expect(webhook.security ?? []).toEqual([]);
+    expect(webhook.parameters).toContainEqual(expect.objectContaining({
+      in: 'header', name: 'X-Signature', required: true,
+    }));
+    expect(webhook.requestBody.content['application/json'].schema.required).toContain('data');
+    expect(webhook.responses['200'].content['application/json'].schema.properties.status.enum).toContain('duplicate');
+    const track = paths['/api/orders/{id}/track'].get;
+    expect(track.security).toEqual([{ BearerAuth: [] }, { TrackingToken: [] }]);
+    expect(track.parameters).toContainEqual(expect.objectContaining({ name: 'Last-Event-ID', in: 'header' }));
+    expect(track.responses['200'].content['text/event-stream']).toBeDefined();
+    for (const [path, field] of [['/api/admin/orders/{id}/delays', 'classifications'], ['/api/admin/metrics/dispatch', 'orders_by_status']] as const) {
+      expect(paths[path].get.responses['200'].content['application/json'].schema.properties[field]).toBeDefined();
+    }
+    for (const [path, methods] of Object.entries(paths)) {
+      if (!path.startsWith('/api/') || /^\/api\/(auth|eval|payments)\//.test(path)) continue;
+      for (const method of Object.values(methods as Record<string, { security: unknown[] }>)) {
+        expect(method.security).toContainEqual({ BearerAuth: [] });
+      }
+    }
+  });
+
   it('uses the standard error format for unknown routes', async () => {
     const response = await app.inject({ method: 'GET', url: '/missing-route' });
     expect(response.statusCode).toBe(404);

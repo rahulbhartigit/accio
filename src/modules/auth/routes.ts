@@ -55,6 +55,7 @@ export function registerAuthRoutes(app: FastifyInstance): void {
     schema: {
       tags: ['auth'],
       summary: 'Register a customer, restaurant, or rider account',
+      description: 'Restaurants must provide both pickup coordinates. Customers and riders may omit both.',
       body: registerBody,
       response: { 201: authResponse },
     },

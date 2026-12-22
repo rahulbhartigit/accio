@@ -1,7 +1,7 @@
 # Test Strategy — Tomato Live
 
 Runner: **Vitest** (fast TypeScript native execution, parallel control, clean assertions).  
-Integration tests run against **real PostgreSQL 16 + Redis 7** (local Docker Compose or CI service containers) — never mocked DB/Redis for dispatch, idempotency, or webhook tests!
+Use `npm run test:services` to start dedicated PostgreSQL 16 and Redis 7 containers and apply migrations. Run `npm test`, then `npm run test:stop` to discard the fixtures. Vitest uses isolated URLs and disables live Gemini requests. The persistent Neon database is reserved for application data.
 
 ## 1. Test Pyramid Mapped to Rubric
 
@@ -71,7 +71,9 @@ Integration tests run against **real PostgreSQL 16 + Redis 7** (local Docker Com
 - Verify headers: `content-type: text/event-stream`, `x-accel-buffering: no`.
 
 ### 2.5 AI Support & Bonus Rate Limiter
-- `support-ai.test.ts`: grounded status, delay reason `NO_RIDER_AVAILABLE`, unknown order refuses to invent status, cross-customer `403`, prompt injection ignored, `LLM_PROVIDER=none` fallback works (`mode: "fallback"`).
+- `llm-provider.test.ts` exercises function selection, untrusted responses, timeout, quota, network and JSON failures.
+- `skeleton.test.ts` verifies the generated authentication requirements, header parameters, error schema, webhook body, stream response and admin output.
+- `support-rate-limit.test.ts`: grounded status, delay reason `NO_RIDER_AVAILABLE`, unknown order refuses to invent status, cross-customer `403`, prompt injection ignored, `LLM_PROVIDER=none` fallback works (`mode: "fallback"`).
 - `eval.integration.test.ts`: returns `404` when `ENABLE_EVAL_ENDPOINTS=false`; exact response shape when `true`.
 - `rate-limit.integration.test.ts`: burst over limit on `/api/support/ask` returns `429 RATE_LIMITED` + `Retry-After` + `X-RateLimit-*` headers; `/api/payments/webhook` and `/api/eval/*` are exempt.
 

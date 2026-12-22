@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../src/app.js';
 import { issueToken } from '../../src/common/auth.js';
 import { config } from '../../src/common/config.js';
@@ -77,6 +77,67 @@ describe('M7 AI support, admin ops & B1 rate limiting bonus', () => {
       }
     }
     await app.close();
+  });
+
+  it('resolves the latest owned order and embedded UUIDs without exposing other orders to Gemini', async () => {
+    const original = { ...config };
+    const provider = vi.fn().mockImplementation(() => Promise.resolve(Response.json({
+      candidates: [{ content: { parts: [{ functionCall: { name: 'get_rider_location_and_eta', args: {} } }] } }],
+    })));
+    vi.stubGlobal('fetch', provider);
+    config.LLM_PROVIDER = 'gemini';
+    config.GEMINI_API_KEY = 'test-key';
+    const ask = (token: string, question: string) => app.inject({
+      method: 'POST', url: '/api/support/ask',
+      headers: { authorization: `Bearer ${token}` }, payload: { question },
+    });
+    try {
+      expect((await ask(customer2Token, 'Where is my order?')).json().grounded_data).toEqual({ found: false });
+      expect((await ask(customer2Token, `Show ${orderId}`)).statusCode).toBe(403);
+      expect((await ask(customer1Token, `Find ${randomUUID()}`)).json().grounded_data).toEqual({ found: false });
+      expect(provider).not.toHaveBeenCalled();
+      for (const question of ['Where is my order?', `ETA for ${orderId}?`]) {
+        const res = await ask(customer1Token, question);
+        expect(res.statusCode).toBe(200);
+        const result = res.json();
+        expect(result).toMatchObject({ order_id: orderId, mode: 'gemini', grounded_data: { status: 'PLACED', payment_status: 'PENDING' } });
+        expect(result.answer).toContain(`Estimated arrival in ${result.grounded_data.eta_minutes} minutes`);
+        expect(result.answer).toContain('PENDING');
+        expect(result.tools_used).toContain('get_rider_location_and_eta');
+      }
+      expect(provider).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(provider.mock.calls)).not.toContain(orderId);
+    } finally {
+      Object.assign(config, original);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counts overdue offers for support even before the timeout worker has run', async () => {
+    const id = randomUUID();
+    orderIds.push(id);
+    await db.query(
+      `INSERT INTO orders (id, customer_id, restaurant_id, status, payment_status, dispatch_state, total,
+        pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, ready_at)
+       VALUES ($1,$2,$3,'READY','SUCCEEDED','OFFERED',500,28,77,28,77,NOW())`,
+      [id, customer1Id, restaurantId],
+    );
+    const riders = [randomUUID(), randomUUID()];
+    userIds.push(...riders);
+    await db.query(`INSERT INTO users (id, role, name, password_hash)
+      SELECT id, 'rider', 'Offline', 'unused' FROM unnest($1::uuid[]) AS id`, [riders]);
+    await db.query('INSERT INTO riders (id) SELECT unnest($1::uuid[])', [riders]);
+    await db.query(`INSERT INTO offers (order_id, rider_id, status, attempt_round, distance_km, expires_at)
+      VALUES ($1,$2,'EXPIRED',1,1,NOW()), ($1,$3,'CREATED',1,1,NOW() - INTERVAL '1 second')`, [id, ...riders]);
+    const result = await app.inject({
+      method: 'POST', url: '/api/support/ask', headers: { authorization: `Bearer ${customer1Token}` },
+      payload: { order_id: id, question: 'What is causing the delay?' },
+    });
+    expect(result.json()).toMatchObject({
+      delay_reason: 'NO_RIDER_AVAILABLE',
+      grounded_data: { status: 'READY', expired_offers_count: 2, delay_reason: 'NO_RIDER_AVAILABLE' },
+    });
+    expect((await db.query('SELECT status FROM offers WHERE rider_id = $1', [riders[1]])).rows[0].status).toBe('CREATED');
   });
 
   it('answers grounded status, detects NO_RIDER_AVAILABLE, resists injection, and enforces ownership', async () => {

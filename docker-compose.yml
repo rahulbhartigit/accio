@@ -35,7 +35,7 @@ services:
     environment:
       NODE_ENV: development
       DATABASE_URL: postgresql://tomato:tomato@postgres:5432/tomato
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: redis://redis:6379/0
     depends_on:
       postgres:
         condition: service_healthy
@@ -50,9 +50,9 @@ services:
       PORT: 3000
       LOG_LEVEL: info
       DATABASE_URL: postgresql://tomato:tomato@postgres:5432/tomato
-      REDIS_URL: redis://redis:6379
-      JWT_SECRET: dev-only-change-this-secret-before-deploy-please
-      PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: "${JWT_SECRET:?Set JWT_SECRET in .env}"
+      PAYMENT_WEBHOOK_SECRET: "${PAYMENT_WEBHOOK_SECRET:-whsec_aiopen_r2_test}"
       ENABLE_EVAL_ENDPOINTS: "${ENABLE_EVAL_ENDPOINTS:-false}"
       LLM_PROVIDER: "${LLM_PROVIDER:-none}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
@@ -60,10 +60,8 @@ services:
       LLM_TIMEOUT_MS: "${LLM_TIMEOUT_MS:-8000}"
       RATE_LIMIT_ENABLED: "${RATE_LIMIT_ENABLED:-true}"
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
-      postgres:
-        condition: service_healthy
       redis:
         condition: service_healthy
       migrate:
@@ -72,7 +70,7 @@ services:
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 10s
-      timeout: 4s
+      timeout: 18s
       retries: 10
 
   worker:
@@ -82,14 +80,12 @@ services:
       NODE_ENV: development
       LOG_LEVEL: info
       DATABASE_URL: postgresql://tomato:tomato@postgres:5432/tomato
-      REDIS_URL: redis://redis:6379
-      JWT_SECRET: dev-only-change-this-secret-before-deploy-please
-      PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: "${JWT_SECRET:?Set JWT_SECRET in .env}"
+      PAYMENT_WEBHOOK_SECRET: "${PAYMENT_WEBHOOK_SECRET:-whsec_aiopen_r2_test}"
       OFFER_TTL_SECONDS: "${OFFER_TTL_SECONDS:-30}"
       SWEEPER_INTERVAL_MS: "${SWEEPER_INTERVAL_MS:-5000}"
     depends_on:
-      postgres:
-        condition: service_healthy
       redis:
         condition: service_healthy
       migrate:

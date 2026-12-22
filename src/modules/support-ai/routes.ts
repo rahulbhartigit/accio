@@ -3,21 +3,13 @@ import { type ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { authenticate, requireRoles } from '../../common/auth.js';
 import { config } from '../../common/config.js';
+import { askResponseSchema } from './schemas.js';
 import { DELAY_REASONS } from '../../common/types.js';
 import { askSupport, getDispatchMetrics, getOrderDelays } from './service.js';
 
 const askBodySchema = z.object({
   order_id: z.string().uuid().optional(),
   question: z.string().trim().min(1).max(1_000),
-});
-
-const askResponseSchema = z.object({
-  order_id: z.string().uuid().nullable(),
-  answer: z.string(),
-  grounded_data: z.record(z.unknown()),
-  tools_used: z.array(z.string()),
-  delay_reason: z.enum(DELAY_REASONS),
-  mode: z.enum(['bedrock', 'gemini', 'fallback']),
 });
 
 const orderParamsSchema = z.object({
@@ -56,6 +48,13 @@ export function registerSupportRoutes(app: FastifyInstance): void {
       tags: ['admin'],
       summary: 'Retrieve recorded delay classifications for an order',
       params: orderParamsSchema,
+      response: { 200: z.object({
+        order_id: z.string().uuid(),
+        classifications: z.array(z.object({
+          reason: z.enum(DELAY_REASONS), confidence: z.number().min(0).max(1),
+          evidence: z.record(z.unknown()), source: z.string(), created_at: z.string().datetime(),
+        })),
+      }) },
     },
   }, async (request) => {
     return getOrderDelays(request.params.id);
@@ -66,6 +65,11 @@ export function registerSupportRoutes(app: FastifyInstance): void {
     schema: {
       tags: ['admin'],
       summary: 'Retrieve dispatch health and invariant metrics',
+      response: { 200: z.object({
+        orders_by_status: z.record(z.number().int().nonnegative()),
+        active_offers: z.number().int().nonnegative(), online_riders: z.number().int().nonnegative(),
+        escalated_orders: z.number().int().nonnegative(), over_capacity_riders: z.number().int().nonnegative(),
+      }) },
     },
   }, async () => {
     return getDispatchMetrics();
