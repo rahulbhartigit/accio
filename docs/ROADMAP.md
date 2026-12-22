@@ -58,7 +58,7 @@ Drop strictly from bottom to top — **never** cut M1–M7 or test hooks:
 3. **1:45–3:00 — End-to-end live order + SSE:** run quick script or Swagger: spawn eval actors -> create order twice with same `Idempotency-Key` (same ID!) -> reject pre-payment accept (`409 PAYMENT_REQUIRED`) -> reject forged webhook (`401`) -> send valid signed webhook -> `ACCEPTED` -> `READY` -> watch rider offer appear -> open SSE `/track` -> accept & stream moving rider pings with falling ETA -> `PICKED_UP` -> `DELIVERED`.
 4. **3:00–4:15 — Concurrency & walkthrough Qs:** walk through the 3 core answers:
    - *Double assignment:* lock order `orders -> riders -> offers` + `SKIP LOCKED` + reserve at offer + partial unique indexes + `CHECK (active_load <= capacity)`.
-   - *Late accept:* authoritative Postgres `expires_at <= NOW()` inside accept tx commits `EXPIRED`, frees slot, enqueues retry, returns `409 OFFER_EXPIRED`.
+   - *Late accept:* authoritative Postgres `expires_at <= clock_timestamp()` inside accept tx commits `EXPIRED`, frees slot, enqueues retry, returns `409 OFFER_EXPIRED`.
    - *Location scale:* Redis pipeline (`GEOADD`/`ZADD`/`HSET`), zero sync PG writes, 30s sampled batch history, scale math (100 -> 10k riders).
    - Flash simulator output (`0 double assignments, 0 capacity violations, p95 latency`).
 5. **4:15–5:00 — AI support + Bonus:** call `POST /api/support/ask` (real order vs unknown ID vs prompt injection) + quick burst showing live `429 RATE_LIMITED` + `Retry-After`.

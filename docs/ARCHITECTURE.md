@@ -116,7 +116,7 @@ sequenceDiagram
     Note over Q,W: 30s after offer created (or 5s sweeper catches overdue)
     Q->>W: Pop offer-timeout (offerId)
     W->>PG: Tx: lock order -> rider -> offer
-    alt offer.status == CREATED and expires_at <= NOW()
+    alt offer.status == CREATED and expires_at <= clock_timestamp()
         W->>PG: offer -> EXPIRED, rider.active_load--
         W->>Q: Enqueue dispatch-order (next attempt)
         W->>Q: Publish offer.expired
@@ -139,7 +139,7 @@ sequenceDiagram
 
     D->>API: POST /api/riders/:id/offers/:offerId/accept (t = +31s)
     API->>PG: Tx: lock order -> rider -> offer
-    API->>PG: Sees status=CREATED & expires_at <= NOW() (or status=EXPIRED)
+    API->>PG: Sees status=CREATED & expires_at <= clock_timestamp() (or status=EXPIRED)
     alt still CREATED in DB
         API->>PG: Transition offer -> EXPIRED, rider.active_load--
         API->>PG: COMMIT expiry (do NOT rollback!)

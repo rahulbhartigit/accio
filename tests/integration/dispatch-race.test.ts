@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../src/app.js';
 import { issueToken } from '../../src/common/auth.js';
 import { config } from '../../src/common/config.js';
@@ -108,6 +108,86 @@ describe('G1 Dispatch correctness & race tests', () => {
 
     const createdOffers = await db.query(`SELECT id FROM offers WHERE rider_id = $1 AND status = 'CREATED'`, [rider.id]);
     expect(createdOffers.rowCount).toBe(1);
+  });
+
+  it('expands the radius when nearby capacity is reserved', async () => {
+    const cust = await seedActor('customer', 22, 77);
+    const rest = await seedActor('restaurant', 22, 77);
+    const near = await seedActor('rider', 22.001, 77, 1);
+    const far = await seedActor('rider', 22.04, 77, 1); // 4.4 km
+    const first = await seedReadyOrder(cust.id, rest.id, 22, 77);
+    expect((await processDispatchJob(first)).riderId).toBe(near.id);
+
+    const next = await seedReadyOrder(cust.id, rest.id, 22, 77);
+    expect((await processDispatchJob(next)).kind).toBe('RETRY');
+    expect((await processDispatchJob(next)).kind).toBe('RETRY');
+    expect(await processDispatchJob(next)).toMatchObject({ kind: 'OFFERED', riderId: far.id });
+  });
+
+  it('bounds fast retries when the only available rider stays locked', async () => {
+    const cust = await seedActor('customer', 23, 77);
+    const rest = await seedActor('restaurant', 23, 77);
+    const rider = await seedActor('rider', 23, 77);
+    const orderId = await seedReadyOrder(cust.id, rest.id, 23, 77);
+    const blocker = await db.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT id FROM riders WHERE id = $1 FOR UPDATE', [rider.id]);
+      expect((await processDispatchJob(orderId)).kind).toBe('CONTENDED');
+      for (let i = 1; i < config.DISPATCH_MAX_ATTEMPTS; i++) await processDispatchJob(orderId);
+      const order = await db.query('SELECT dispatch_state FROM orders WHERE id = $1', [orderId]);
+      expect(order.rows[0].dispatch_state).toBe('ESCALATED');
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+    }
+    expect((await processDispatchJob(orderId)).riderId).toBe(rider.id);
+  });
+
+  it.each(['accept', 'timeout'])('checks expiry after a lock wait during %s', async (action) => {
+    const lat = action === 'accept' ? 24 : 25;
+    const cust = await seedActor('customer', lat, 77);
+    const rest = await seedActor('restaurant', lat, 77);
+    const rider = await seedActor('rider', lat, 77, 1);
+    const orderId = await seedReadyOrder(cust.id, rest.id, lat, 77);
+    const { offerId } = await processDispatchJob(orderId);
+    expect(offerId).toBeDefined();
+    const blocker = await db.connect();
+    try {
+      await blocker.query('BEGIN');
+      const lock = await blocker.query('SELECT pg_backend_pid() AS pid FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
+      const pending = action === 'accept'
+        ? app.inject({
+          method: 'POST',
+          url: `/api/riders/${rider.id}/offers/${offerId}/accept`,
+          headers: { authorization: `Bearer ${rider.token}` },
+        }).then((res) => ({ status: res.statusCode, code: res.json().error?.code }))
+        : expireOffer(offerId!);
+
+      // Move the deadline between transaction start and lock acquisition without a timing race.
+      await vi.waitFor(async () => {
+        const waiting = await db.query(
+          'SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))', [lock.rows[0].pid],
+        );
+        expect(waiting.rowCount).toBeGreaterThan(0);
+      }, { timeout: 3000 });
+      await blocker.query('UPDATE offers SET expires_at = clock_timestamp() WHERE id = $1', [offerId]);
+      await blocker.query('COMMIT');
+      expect(await pending).toEqual(action === 'accept'
+        ? { status: 409, code: 'OFFER_EXPIRED' }
+        : { expired: true, redispatched: true });
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+    }
+    const result = await db.query(
+      `SELECT f.status, r.active_load, o.assigned_rider_id, o.dispatch_state
+       FROM offers f JOIN orders o ON o.id = f.order_id JOIN riders r ON r.id = f.rider_id
+       WHERE f.id = $1`, [offerId],
+    );
+    expect(result.rows[0]).toEqual({
+      status: 'EXPIRED', active_load: 0, assigned_rider_id: null, dispatch_state: 'SEARCHING',
+    });
   });
 
   it('handles accept vs expire collision atomically with zero corrupted state', async () => {

@@ -44,7 +44,7 @@ Short, committed decisions. Every ADR states options, choice, rationale, and mai
 - **Choice:** **Three-layer defense:**
   1. Primary: BullMQ delayed job (`delay: 30000`, `jobId: "timeout:" + offerId`) for crisp ~30s cascade.
   2. Safety net: Worker periodic sweeper every 5s queries `offers WHERE status='CREATED' AND expires_at <= NOW()` and expires them using the exact same transactional function.
-  3. Authoritative guard: `POST /api/riders/:id/offers/:offerId/accept` always checks `offer.expires_at <= NOW()` inside the Postgres transaction.
+  3. Authoritative guard: `POST /api/riders/:id/offers/:offerId/accept` always checks `offer.expires_at <= clock_timestamp()` inside the Postgres transaction.
 - **Why:** A delayed job alone fails if Redis drops the job or lags; a sweeper alone adds 0–5s jitter. Combining them gives sub-second timeout accuracy **and** zero reliance on Redis clock/job survival for correctness.
 - **Risk:** Duplicate expiry invocation (delayed job + sweeper + late accept). *Mitigation:* expiry function is strictly idempotent (`if offer.status !== 'CREATED' return noop`).
 

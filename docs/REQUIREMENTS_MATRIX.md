@@ -55,7 +55,7 @@ Canonical mapping of every brief requirement, test hook, required endpoint, walk
 | ID | Walkthrough Question | Where Answered | Core Proof Point | Priority | Status |
 |---|---|---|---|---|---|
 | W1 | How do you prevent double assignment? | `docs/DISPATCH_DESIGN.md` §9 | Lock ordering (`orders -> riders -> offers`) in Postgres tx + partial unique indexes (`uq_offers_one_active_per_order`, `uq_offers_one_accepted_per_order`) + single `orders.assigned_rider_id` + `CHECK (active_load <= capacity)` | P0 | PLANNED |
-| W2 | What happens when a rider accepts after the timeout? | `docs/DISPATCH_DESIGN.md` §9 | Accept handler checks `offer.expires_at <= NOW()` inside tx; commits `CREATED -> EXPIRED`, decrements `active_load`, enqueues next dispatch, returns `409 OFFER_EXPIRED` (never assigns, never relies solely on delayed job) | P0 | PLANNED |
+| W2 | What happens when a rider accepts after the timeout? | `docs/DISPATCH_DESIGN.md` §9 | Accept handler checks `offer.expires_at <= clock_timestamp()` inside tx; commits `CREATED -> EXPIRED`, decrements `active_load`, enqueues next dispatch, returns `409 OFFER_EXPIRED` (never assigns, never relies solely on delayed job) | P0 | PLANNED |
 | W3 | How do location writes scale? | `docs/LOCATION_AND_TRACKING_DESIGN.md` §2 | Hot path writes only to Redis (single pipeline: `GEOADD` + `ZADD` + `HSET`), zero sync Postgres writes per ping; history sampled every 30s/async batch; back-of-envelope math for 100 -> 10k -> 50k riders | P0 | PLANNED |
 
 ## 5. Evaluation Rubric Coverage

@@ -36,9 +36,9 @@ Given `order` (`pickup_lat`, `pickup_lng`, `dispatch_round`, `dispatch_attempts`
    - First two attempts try `3 km`, next two `6 km`, then `10 km`, finally `15 km`.
 2. **Redis GEO shortlist:**
    ```text
-   GEOSEARCH riders:geo FROMLONLAT <pickup_lng> <pickup_lat> BYRADIUS <radiusKm> km ASC COUNT 30 WITHDIST
+   GEOSEARCH riders:geo FROMLONLAT <pickup_lng> <pickup_lat> BYRADIUS <radiusKm> km ASC COUNT 200 WITHDIST
    ```
-   Returns up to 30 nearest riders sorted by distance ascending.
+   Returns up to 200 nearest riders sorted by distance ascending.
 3. **Freshness filter (online check, 60s cutoff):**
    - Single Redis pipeline `ZSCORE riders:last_seen <riderId>` for the shortlist (or `ZMSCORE` in Redis 6.2+/7 — one round-trip!).
    - Keep only riders where `nowMs - lastSeenMs <= RIDER_OFFLINE_THRESHOLD_SECONDS * 1000` (60,000 ms).
@@ -111,7 +111,7 @@ async function processDispatchJob(orderId: string): Promise<void> {
   // Step 2: Query Redis GEO for nearest online candidates
   const radiusKm = pickRadiusKm(pre.dispatch_attempts);
   const candidates = await locations.findNearestOnlineRiders(
-    pre.pickup_lat, pre.pickup_lng, radiusKm, /* limit */ 30
+    pre.pickup_lat, pre.pickup_lng, radiusKm, /* limit */ 200
   );
   // Filter out riders already offered in this round
   const excluded = await getAlreadyOfferedRiderIds(orderId, pre.dispatch_round);
@@ -172,7 +172,7 @@ async function processDispatchJob(orderId: string): Promise<void> {
 
     const offer = await tx.one(
       `INSERT INTO offers (order_id, rider_id, status, attempt_round, distance_km, expires_at)
-       VALUES ($1, $2, 'CREATED', $3, $4, NOW() + ($5 || ' seconds')::interval)
+       VALUES ($1, $2, 'CREATED', $3, $4, clock_timestamp() + ($5 || ' seconds')::interval)
        RETURNING *`,
       [orderId, chosen.riderId, order.dispatch_round, chosen.distanceKm, config.OFFER_TTL_SECONDS]
     );
@@ -203,7 +203,7 @@ async function processDispatchJob(orderId: string): Promise<void> {
 }
 ```
 
-*(Note: if `SKIP LOCKED` skipped ALL candidates only because they were temporarily locked, `delay` retries quickly in 300ms without consuming an escalation attempt — implement as a separate `kind: 'CONTENDED'` branch in Stage 2!)*
+The worker claims one eligible rider in GEO distance order with a single `FOR UPDATE SKIP LOCKED` query. On a miss, an unlocked eligibility check distinguishes apparent lock contention from full capacity. Contention triggers a 300 ms retry. Every miss advances the attempt count, so a full pool expands the search radius and persistent contention eventually triggers escalation.
 
 ### 5.2 Accept Offer (`POST /api/riders/:id/offers/:offerId/accept`)
 
@@ -247,15 +247,13 @@ async function acceptOffer(riderId: string, offerId: string) {
     if (offer.status !== 'CREATED') {
       return { kind: 'OFFER_NOT_ACTIVE', reason: offer.status };
     }
-    // 5. LATE ACCEPT CHECK (authoritative, even if delayed job hasn't fired yet!)
-    // Use DB clock (NOW()) inside transaction to avoid API-node clock skew
-    const isExpired = await tx.one(
-      `SELECT ($1::timestamptz <= NOW()) AS expired`, [offer.expires_at]
+    // The transaction may have waited on a lock. NOW() would still report its start time.
+    const updatedOffer = await tx.one(
+      `UPDATE offers SET status = CASE WHEN expires_at <= clock_timestamp()
+          THEN 'EXPIRED'::offer_status ELSE 'ACCEPTED'::offer_status END,
+        responded_at = clock_timestamp() WHERE id = $1 RETURNING *`, [offerId]
     );
-    if (isExpired.expired) {
-      await tx.query(
-        `UPDATE offers SET status = 'EXPIRED', responded_at = NOW() WHERE id = $1`, [offerId]
-      );
+    if (updatedOffer.status === 'EXPIRED') {
       await tx.query(
         `UPDATE riders SET active_load = active_load - 1 WHERE id = $1`, [rider.id]
       );
@@ -268,15 +266,11 @@ async function acceptOffer(riderId: string, offerId: string) {
     }
 
     // 6. Valid accept! (active_load stays unchanged — slot was already reserved at offer creation)
-    const updatedOffer = await tx.one(
-      `UPDATE offers SET status = 'ACCEPTED', responded_at = NOW() WHERE id = $1 RETURNING *`,
-      [offerId]
-    );
     const updatedOrder = await tx.one(
       `UPDATE orders
        SET assigned_rider_id = $2,
            dispatch_state = 'ASSIGNED',
-           assigned_at = NOW(),
+           assigned_at = clock_timestamp(),
            version = version + 1,
            updated_at = NOW()
        WHERE id = $1
@@ -321,10 +315,12 @@ async function expireOffer(offerId: string): Promise<void> {
     const offer = await tx.one(`SELECT * FROM offers WHERE id = $1 FOR UPDATE`, [offerId]);
 
     if (offer.status !== 'CREATED') return { expired: false };
-    const { expired } = await tx.one(`SELECT ($1::timestamptz <= NOW()) AS expired`, [offer.expires_at]);
-    if (!expired) return { expired: false };
+    const expired = await tx.query(
+      `UPDATE offers SET status = 'EXPIRED', responded_at = clock_timestamp()
+       WHERE id = $1 AND expires_at <= clock_timestamp()`, [offerId]
+    );
+    if (!expired.rowCount) return { expired: false };
 
-    await tx.query(`UPDATE offers SET status = 'EXPIRED', responded_at = NOW() WHERE id = $1`, [offerId]);
     await tx.query(`UPDATE riders SET active_load = active_load - 1 WHERE id = $1`, [rider.id]);
     if (order.status === 'READY' && order.assigned_rider_id === null) {
       await tx.query(
@@ -361,7 +357,7 @@ stateDiagram-v2
 |---|---:|---|---|
 | Valid accept before `expires_at` | `200` | — | `offer=ACCEPTED`, `order.assigned_rider_id=rider`, timeout job cancelled best-effort |
 | Duplicate accept (same rider, already `ACCEPTED`) | `200` | — | Idempotent no-op |
-| Late accept (`NOW() >= expires_at`, delayed job not yet run) | `409` | `OFFER_EXPIRED` | Commits `EXPIRED`, `active_load--`, enqueues next dispatch |
+| Late accept (`clock_timestamp() >= expires_at`, delayed job not yet run) | `409` | `OFFER_EXPIRED` | Commits `EXPIRED`, `active_load--`, enqueues next dispatch |
 | Late accept (already `EXPIRED` by worker/sweeper) | `409` | `OFFER_EXPIRED` | No-op |
 | Order already assigned to another rider | `409` | `OFFER_NOT_ACTIVE` | No-op |
 | Wrong rider JWT / offer belongs to another rider | `403` | `FORBIDDEN` | No-op |
@@ -376,7 +372,7 @@ stateDiagram-v2
 | Two workers dispatch the **same order** simultaneously | Both run `SELECT ... FROM orders WHERE id = $1 FOR UPDATE`. Winner inserts `CREATED` offer; loser sees `existingActive` and exits. Hard backstop: `uq_offers_one_active_per_order`. |
 | Two orders try to claim the **same rider** at last capacity slot | Both lock `riders` row (`FOR UPDATE SKIP LOCKED`). Only one increments `active_load`; other skips to next candidate. Hard backstop: `CHECK (active_load <= capacity)`. |
 | **Accept vs 30s expiry** at the exact same millisecond | Both lock `orders -> riders -> offers`. First wins atomically. If Accept wins (before `expires_at`), Expiry sees `ACCEPTED` and no-ops. If Expiry wins, Accept sees `EXPIRED` and returns `409 OFFER_EXPIRED`. |
-| **Late accept** while BullMQ delayed job is stuck/delayed | Accept explicitly checks `expires_at <= NOW()` (DB clock) inside tx, commits `EXPIRED`, decrements `active_load`, enqueues next dispatch, returns `409 OFFER_EXPIRED`. |
+| **Late accept** while BullMQ delayed job is stuck/delayed | Accept explicitly checks `expires_at <= clock_timestamp()` (DB clock) inside tx, commits `EXPIRED`, decrements `active_load`, enqueues next dispatch, returns `409 OFFER_EXPIRED`. |
 | **Worker crashes** after Postgres commit, before `enqueueOfferTimeout` | 5s Postgres sweeper finds `CREATED` offers where `expires_at <= NOW()` and expires them using the exact same `expireOffer()`. |
 | **Worker crashes** after `READY` commit, before `dispatch-order` enqueue | 5s Postgres sweeper finds `READY` unassigned orders with no active offer and re-enqueues them. |
 | **Duplicate job delivery** (at-least-once BullMQ) | Both `processDispatchJob` and `expireOffer` are strictly idempotent; DB unique indexes prevent duplicate offers/assignments. |
@@ -390,4 +386,4 @@ stateDiagram-v2
 > "Postgres is the single source of truth, and we combine three layers so double assignment can't happen even under bugs or parallel workers. First, dispatch always runs asynchronously in a separate BullMQ worker — never in the HTTP request — and Redis GEO is only used as a fast candidate shortlist. Second, every claim, accept, expiry, and cancellation runs in one Postgres transaction using a strict global lock order — `orders`, then `riders`, then `offers` — so concurrent workers serialize cleanly with zero deadlocks. When selecting a rider we reserve their capacity slot immediately at offer creation with `FOR UPDATE SKIP LOCKED`, so `active_load` counts both pending offers and active orders and can never exceed `capacity`. Third, we have hard database backstops: `orders.assigned_rider_id` is a single column, partial unique indexes guarantee at most one `CREATED` offer and at most one `ACCEPTED` offer per order, and a `CHECK (active_load >= 0 AND active_load <= capacity)` constraint blocks over-allocation at the database layer."
 
 ### Q2: "What happens when a rider accepts after the timeout?"
-> "We don't trust a delayed queue job alone for correctness — we use three layers: a 30-second BullMQ delayed job, a 5-second Postgres safety sweeper, and an authoritative clock check inside the accept endpoint itself. When the rider calls accept, we lock `orders -> riders -> offers` and check `expires_at <= NOW()` using Postgres's clock. If the delayed job hasn't fired yet but the 30 seconds have passed, the accept handler transitions the offer to `EXPIRED`, releases the rider's reserved capacity slot, **commits** that change (instead of throwing inside the transaction and rolling it back), enqueues the next dispatch attempt, and returns `409 OFFER_EXPIRED`. If the worker already expired it, it returns the same `409 OFFER_EXPIRED`. And if accept and expiry collide at the exact same instant, whichever acquires the row locks first wins — never both."
+> "We don't trust a delayed queue job alone for correctness — we use three layers: a 30-second BullMQ delayed job, a 5-second Postgres safety sweeper, and an authoritative clock check inside the accept endpoint itself. When the rider calls accept, we lock `orders -> riders -> offers` and compare `expires_at` with `clock_timestamp()` in the update after all lock waits. If the delayed job hasn't fired yet but the 30 seconds have passed, the accept handler transitions the offer to `EXPIRED`, releases the rider's reserved capacity slot, **commits** that change (instead of throwing inside the transaction and rolling it back), enqueues the next dispatch attempt, and returns `409 OFFER_EXPIRED`. If the worker already expired it, it returns the same `409 OFFER_EXPIRED`. And if accept and expiry collide at the exact same instant, whichever acquires the row locks first wins — never both."
