@@ -386,6 +386,7 @@ export async function transitionOrderStatus(
       } else if (toStatus === 'CANCELLED') {
         updates.push(
           "dispatch_state = 'IDLE'",
+          'eta_minutes = NULL',
           'cancelled_at = NOW()',
           `cancelled_by = $${params.length + 1}::uuid`,
           `cancelled_reason = $${params.length + 2}`,

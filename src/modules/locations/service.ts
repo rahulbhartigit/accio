@@ -16,6 +16,8 @@ export const REDIS_KEYS = {
 
 const RIDER_POS_TTL_SECONDS = 300;
 const ACTIVE_ORDERS_CACHE_TTL_SECONDS = 60;
+const IDLE_MARKER = 'idle';
+const IDLE_CACHE_TTL_SECONDS = 15;
 const STALE_PRUNE_MS = 60 * 60 * 1_000;
 const HISTORY_RETENTION_HOURS = 48;
 const ETA_PERSIST_DELTA_MIN = 0.3;
@@ -87,10 +89,41 @@ export async function seedRiderLocation(
 export async function setRiderActiveOrder(riderId: string, orderId: string): Promise<void> {
   const key = REDIS_KEYS.riderActiveOrders(riderId);
   await redis
-    .pipeline()
+    .multi()
+    .srem(key, IDLE_MARKER)
     .sadd(key, orderId)
     .expire(key, ACTIVE_ORDERS_CACHE_TTL_SECONDS)
     .exec();
+}
+
+async function loadActiveOrders(riderId: string): Promise<ActiveOrderRow[]> {
+  const key = REDIS_KEYS.riderActiveOrders(riderId);
+  const cached = await redis.smembers(key);
+  // Missing keys require a lookup. Only an explicit idle result can skip it.
+  if (cached.length === 1 && cached[0] === IDLE_MARKER) return [];
+
+  // Use the assigned-rider index so a partially rebuilt set cannot hide a
+  // second assignment. Active pings need the current phase and ETA anyway.
+  const { rows } = await db.query<ActiveOrderRow>(
+    `SELECT id, status, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, eta_minutes, assigned_rider_id
+     FROM orders WHERE assigned_rider_id = $1 AND status IN ('READY', 'PICKED_UP')`,
+    [riderId],
+  );
+  const ids = rows.map((row) => row.id);
+  const stale = cached.filter((id) => !ids.includes(id));
+  if (!ids.length || stale.length || ids.length !== cached.length) {
+    // Only remove observed entries. A concurrent assignment may have added
+    // another ID since the read, and always takes precedence over 'idle'.
+    const refresh = redis.multi();
+    if (stale.length) refresh.srem(key, ...stale);
+    if (ids.length) {
+      refresh.sadd(key, ...ids).expire(key, ACTIVE_ORDERS_CACHE_TTL_SECONDS);
+    } else {
+      refresh.sadd(key, IDLE_MARKER).expire(key, IDLE_CACHE_TTL_SECONDS);
+    }
+    await refresh.exec();
+  }
+  return rows;
 }
 
 export async function removeRiderActiveOrder(riderId: string, orderId: string): Promise<void> {
@@ -128,6 +161,22 @@ export async function isRiderOnline(riderId: string, nowMs = Date.now()): Promis
   const lastSeenRaw = await redis.zscore(REDIS_KEYS.ridersLastSeen, riderId);
   if (lastSeenRaw === null) return false;
   return nowMs - Number(lastSeenRaw) <= config.RIDER_OFFLINE_THRESHOLD_SECONDS * 1_000;
+}
+
+export async function getActiveRiderPosition(order: {
+  id: string;
+  assigned_rider_id: string | null;
+  status: OrderStatus;
+}): Promise<RiderPosition | null> {
+  if (!order.assigned_rider_id || (order.status !== 'READY' && order.status !== 'PICKED_UP')) return null;
+  const position = await getRiderPosition(order.assigned_rider_id);
+  if (!position) return null;
+  // A delivery or cancellation may have committed while fetching the position.
+  const active = await db.query(
+    `SELECT 1 FROM orders WHERE id = $1 AND assigned_rider_id = $2 AND status IN ('READY', 'PICKED_UP')`,
+    [order.id, order.assigned_rider_id],
+  );
+  return active.rowCount === 1 ? position : null;
 }
 
 export async function findNearestOnlineRiders(
@@ -203,27 +252,7 @@ export async function recordRiderLocation(
     .expire(posKey, RIDER_POS_TTL_SECONDS)
     .exec();
 
-  // Check cached active orders set
-  const activeKey = REDIS_KEYS.riderActiveOrders(riderId);
-  const cachedOrderIds = await redis.smembers(activeKey);
-
-  let activeOrders: ActiveOrderRow[] = [];
-  if (cachedOrderIds.length > 0) {
-    const { rows } = await db.query<ActiveOrderRow>(
-      `SELECT id, status, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, eta_minutes, assigned_rider_id
-       FROM orders
-       WHERE id = ANY($1::uuid[]) AND assigned_rider_id = $2 AND status IN ('READY', 'PICKED_UP')`,
-      [cachedOrderIds, riderId],
-    );
-    activeOrders = rows;
-    if (rows.length !== cachedOrderIds.length) {
-      const validIds = new Set(rows.map((row) => row.id));
-      const staleIds = cachedOrderIds.filter((id) => !validIds.has(id));
-      if (staleIds.length > 0) {
-        await redis.srem(activeKey, ...staleIds);
-      }
-    }
-  }
+  const activeOrders = await loadActiveOrders(riderId);
 
   let updatedCount = 0;
   const riderCoords: LatLng = { lat: input.lat, lng: input.lng };
@@ -273,7 +302,11 @@ export async function recordRiderLocation(
       .exec();
 
     if (shouldPersist && newEta !== null) {
-      db.query('UPDATE orders SET eta_minutes = $2, updated_at = NOW() WHERE id = $1', [order.id, newEta]).catch(
+      db.query(
+        `UPDATE orders SET eta_minutes = $2, updated_at = NOW()
+         WHERE id = $1 AND assigned_rider_id = $3 AND status = $4`,
+        [order.id, newEta, riderId, order.status],
+      ).catch(
         (error) => console.error('Failed to persist sampled ETA', { orderId: order.id, error }),
       );
     }

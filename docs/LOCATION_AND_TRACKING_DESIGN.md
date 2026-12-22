@@ -15,7 +15,8 @@
    ```
    *(Note: Redis `GEOADD` takes `longitude latitude`, NOT `lat lng` — classic bug prevented!)*
 3. **Active order fan-out:**
-   - Look up active orders assigned to this rider (`SELECT id, status, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, eta_minutes FROM orders WHERE assigned_rider_id = $1 AND status IN ('READY', 'PICKED_UP')` — small in-memory/Redis-cached set `rider:active_orders:{riderId}` invalidated on assign/deliver/cancel so 90% of idle rider pings don't even touch Postgres!).
+   - Cache active order IDs for 60 seconds. On a missing key or an active rider ping, read all assigned `READY` and `PICKED_UP` orders using the PostgreSQL rider index. Repair missing or stale IDs and cache an idle result for 15 seconds. Assignment removes the idle marker atomically.
+   - A sampled ETA write must still match the rider and order phase. Delivery sets ETA to zero and cancellation clears it. Tracking snapshots and support stop reading rider positions for terminal orders. SSE suppresses location events on terminal reconnect and after the terminal status event.
    - For each active order: recompute ETA, update cached ETA (and persist to `orders.eta_minutes` if changed by >= 0.3 min or every 15s), append to Redis Stream `track:stream:{orderId}` (`XADD ... MAXLEN ~ 100`, `EXPIRE 7200`), and `PUBLISH track:order:{orderId}` the `location` event.
 4. **Sampled history persistence (Postgres):**
    - If `nowMs - last_flushed_ms >= LOCATION_HISTORY_SAMPLE_SECONDS * 1000` (30s): push sample onto an in-memory/Redis list buffer `loc:history:queue`, which the worker batch-inserts into `rider_location_history` (and updates `riders.last_lat/last_lng/last_seen_at/is_online=true`) every 5s via a single bulk `INSERT`.

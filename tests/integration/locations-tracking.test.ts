@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../src/app.js';
 import { config } from '../../src/common/config.js';
 import { db } from '../../src/common/db.js';
 import { redis } from '../../src/common/redis.js';
 import { findNearestOnlineRiders, REDIS_KEYS, seedRiderLocation, setRiderActiveOrder } from '../../src/modules/locations/service.js';
 import { computeWebhookSignature } from '../../src/modules/payments/signature.js';
+import { toolGetRiderLocationAndEta } from '../../src/modules/support-ai/tools.js';
+import { replayTrackingEvents } from '../../src/modules/tracking/publisher.js';
 
 interface ParsedSseEvent {
   id: string | null;
@@ -47,6 +49,7 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
   let rider1Id: string;
   let rider1Token: string;
   let rider2Id: string;
+  let rider2Token: string;
 
   beforeAll(async () => {
     app = await buildApp();
@@ -87,6 +90,7 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
       payload: { name: 'R2', email: `loc-d2-${randomUUID()}@example.test`, password: 'password1234', role: 'rider' },
     });
     rider2Id = r2.json().user.id;
+    rider2Token = r2.json().token;
     userIds.push(rider2Id);
   });
 
@@ -98,6 +102,7 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
       }
     }
     if (userIds.length > 0) {
+      await redis.del(...[rider1Id, rider2Id].flatMap((id) => [REDIS_KEYS.riderActiveOrders(id), REDIS_KEYS.riderPos(id)]));
       await redis.zrem(REDIS_KEYS.ridersGeo, ...userIds);
       await redis.zrem(REDIS_KEYS.ridersLastSeen, ...userIds);
       await db.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [userIds]);
@@ -130,6 +135,132 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
     const ids = found.map((c) => c.riderId);
     expect(ids).toContain(rider1Id);
     expect(ids).not.toContain(rider2Id);
+  });
+
+  async function assignOrder(status: 'READY' | 'PICKED_UP') {
+    const created = await app.inject({
+      method: 'POST', url: '/api/orders',
+      headers: { authorization: `Bearer ${customerToken}`, 'idempotency-key': randomUUID() },
+      payload: { restaurant_id: restaurantId, total: 500 },
+    });
+    expect(created.statusCode).toBe(201);
+    const id = created.json().id as string;
+    orderIds.push(id);
+    await db.query(
+      `UPDATE orders SET status = $2, payment_status = 'SUCCEEDED', assigned_rider_id = $3,
+       dispatch_state = 'ASSIGNED', eta_minutes = 7 WHERE id = $1`, [id, status, rider2Id],
+    );
+    await db.query('UPDATE riders SET active_load = active_load + 1 WHERE id = $1', [rider2Id]);
+    await setRiderActiveOrder(rider2Id, id);
+    return id;
+  }
+
+  async function pingRider(lat: number) {
+    const response = await app.inject({
+      method: 'POST', url: `/api/riders/${rider2Id}/location`,
+      headers: { authorization: `Bearer ${rider2Token}` }, payload: { lat, lng: 77.21 },
+    });
+    expect(response.statusCode).toBe(200);
+    return response.json().active_orders_updated;
+  }
+
+  async function finishOrder(id: string, status: 'CANCELLED' | 'DELIVERED') {
+    const token = status === 'CANCELLED' ? restaurantToken : rider2Token;
+    const response = await app.inject({
+      method: 'POST', url: `/api/orders/${id}/status`,
+      headers: { authorization: `Bearer ${token}` }, payload: { status },
+    });
+    expect(response.statusCode).toBe(200);
+    return response.json();
+  }
+
+  it('caches idle riders and invalidates the idle result on assignment', async () => {
+    const key = REDIS_KEYS.riderActiveOrders(rider2Id);
+    expect(await pingRider(28.61)).toBe(0);
+    expect(await redis.ttl(key)).toBeGreaterThan(0);
+    const lookups = vi.spyOn(db, 'query');
+    try {
+      expect(await pingRider(28.61)).toBe(0);
+      expect(lookups).not.toHaveBeenCalled();
+    } finally {
+      lookups.mockRestore();
+    }
+    const ready = await assignOrder('READY');
+    expect(await pingRider(28.62)).toBe(1);
+    await finishOrder(ready, 'CANCELLED');
+  });
+
+  it('restores both active orders and resumes location events after Redis expiry', async () => {
+    const key = REDIS_KEYS.riderActiveOrders(rider2Id);
+    const ready = await assignOrder('READY');
+    const picked = await assignOrder('PICKED_UP');
+    expect(await pingRider(28.62)).toBe(2);
+    await redis.expire(key, 0);
+    expect(await pingRider(28.625)).toBe(2);
+    expect((await redis.smembers(key)).sort()).toEqual([ready, picked].sort());
+    expect(await redis.ttl(key)).toBeGreaterThan(0);
+    for (const id of [ready, picked]) {
+      const events = await replayTrackingEvents(id, '0-0');
+      expect(events.at(-1)).toMatchObject({ event: 'location', data: { lat: 28.625, eta_minutes: expect.any(Number) } });
+    }
+    await finishOrder(ready, 'CANCELLED');
+    await finishOrder(picked, 'DELIVERED');
+  });
+
+  it('does not overwrite a delivered ETA when a sampled update waits on the order lock', async () => {
+    const id = await assignOrder('PICKED_UP');
+    const delivery = await db.connect();
+    try {
+      await delivery.query('BEGIN');
+      const lock = await delivery.query(
+        `UPDATE orders SET status = 'DELIVERED', eta_minutes = 0 WHERE id = $1 RETURNING pg_backend_pid() AS pid`,
+        [id],
+      );
+      await delivery.query('UPDATE riders SET active_load = active_load - 1 WHERE id = $1', [rider2Id]);
+      // The ping still reads PICKED_UP until delivery commits.
+      expect(await pingRider(28.623)).toBe(1);
+      await vi.waitFor(async () => {
+        const waiting = await db.query(
+          'SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))', [lock.rows[0].pid],
+        );
+        expect(waiting.rowCount).toBeGreaterThan(0);
+      }, { timeout: 3000 });
+      await delivery.query('COMMIT');
+    } finally {
+      await delivery.query('ROLLBACK');
+      delivery.release();
+    }
+    const result = await db.query('SELECT eta_minutes FROM orders WHERE id = $1 FOR UPDATE', [id]);
+    expect(result.rows[0].eta_minutes).toBe(0);
+    expect(await pingRider(28.624)).toBe(0);
+  });
+
+  it.each(['CANCELLED', 'DELIVERED'] as const)('hides later rider positions for %s orders', async (status) => {
+    const id = await assignOrder(status === 'CANCELLED' ? 'READY' : 'PICKED_UP');
+    const finished = await finishOrder(id, status);
+    await pingRider(28.71);
+    const response = await fetch(`${baseUrl}/api/orders/${id}/track`, {
+      headers: { authorization: `Bearer ${customerToken}` }, signal: AbortSignal.timeout(3000),
+    });
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let raw = '';
+    try {
+      while (!raw.includes('\n\n')) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        raw += decoder.decode(chunk.value, { stream: true });
+      }
+    } finally {
+      await reader.cancel();
+    }
+    const eta = status === 'CANCELLED' ? null : 0;
+    expect(parseSseChunk(raw)[0]).toMatchObject({
+      event: 'snapshot', data: { status, lat: null, lng: null, eta_minutes: eta },
+    });
+    expect(finished.eta_minutes).toBe(eta);
+    const support = await toolGetRiderLocationAndEta(id, { callerId: finished.customer_id, callerRole: 'customer' });
+    expect(support).toMatchObject({ lat: null, lng: null, rider_online: null, eta_minutes: eta });
   });
 
   it('streams snapshot, live location with falling ETA, enforces role auth, and replays via Last-Event-ID', async () => {

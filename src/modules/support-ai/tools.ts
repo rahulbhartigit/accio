@@ -3,7 +3,7 @@ import { db } from '../../common/db.js';
 import { AppError } from '../../common/errors.js';
 import type { DelayReason, DispatchState, OrderStatus, PaymentStatus } from '../../common/types.js';
 import { computeEta } from '../locations/eta.js';
-import { getRiderPosition } from '../locations/service.js';
+import { getActiveRiderPosition } from '../locations/service.js';
 import { classifyOrderDelay, type DelayClassification } from './delay-classifier.js';
 
 export interface SupportToolContext {
@@ -79,9 +79,7 @@ export async function toolGetRiderLocationAndEta(orderId: string, ctx: SupportTo
   const order = await loadAuthorizedOrder(orderId, ctx);
   if (!order) return { found: false as const };
 
-  const riderPos = order.assigned_rider_id
-    ? await getRiderPosition(order.assigned_rider_id).catch(() => null)
-    : null;
+  const riderPos = await getActiveRiderPosition(order).catch(() => null);
 
   const eta = computeEta({
     status: order.status,
@@ -101,7 +99,7 @@ export async function toolGetRiderLocationAndEta(orderId: string, ctx: SupportTo
     last_seen_seconds_ago: riderPos ? riderPos.lastSeenSecondsAgo : null,
     lat: riderPos ? Math.round(riderPos.lat * 10_000) / 10_000 : null,
     lng: riderPos ? Math.round(riderPos.lng * 10_000) / 10_000 : null,
-    eta_minutes: eta.etaMinutes ?? order.eta_minutes,
+    eta_minutes: eta.etaMinutes,
     phase: eta.phase,
     stale_location: eta.staleLocation,
   };
@@ -160,7 +158,7 @@ export async function toolGetDelaySignals(
       `SELECT COUNT(*)::text AS count FROM offers WHERE order_id = $1 AND status = 'EXPIRED'`,
       [orderId],
     ),
-    order.assigned_rider_id ? getRiderPosition(order.assigned_rider_id).catch(() => null) : Promise.resolve(null),
+    getActiveRiderPosition(order).catch(() => null),
   ]);
 
   const expiredOffersCount = Number(expiredRes.rows[0]?.count ?? 0);

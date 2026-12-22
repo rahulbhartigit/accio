@@ -16,3 +16,10 @@ Status values: `not started` · `in progress` · `done` · `blocked`. Evidence i
 | G2 Simulator | done | `scripts/simulator.ts` (configurable orders/riders/duration/webhook secret; prints p50/p95/p99 latency, double assignments, capacity violations, rate-limit count). |
 | B1 Rate limiting bonus | done | Redis-backed `@fastify/rate-limit` with verified-JWT key generation, exemptions for `/health`, `/ready`, `/docs*`, `/api/payments/webhook`, `/api/eval/*`, and `429 RATE_LIMITED` + `Retry-After` envelope. Verified in `support-rate-limit.test.ts`. |
 | M10 Documentation / hardening | done | Updated `README.md`, `.env.example`, `docker-compose.yml` (adds `worker`), `scripts/smoke.sh` (full flow mode), fixed Fastify 5 `setErrorHandler` registration order so all routes return the exact error envelope. |
+
+## Review follow-up
+
+- Phase 1 complete. Local and Compose configuration use the same Gemini model default. Evaluation endpoints are opt-in. Local credentials and agent directories are excluded from Git and Docker builds.
+- Phase 2 complete. Dispatch expands beyond full riders, bounds contention retries, and decides expiry after lock waits. Tracking recovers missing assignments, caches idle riders, and protects terminal locations and ETAs.
+- Verification passed with 49 tests across 11 files, including the 300-order race. Typecheck, lint, build, Compose probes and a separate end-to-end smoke run with deterministic support passed.
+- Phase 3 pending. Separate simulator GPS pings from offer polling and verify the 120-second workload without unintended rate limits.

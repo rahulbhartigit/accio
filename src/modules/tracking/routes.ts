@@ -7,7 +7,7 @@ import { db } from '../../common/db.js';
 import { AppError } from '../../common/errors.js';
 import type { DispatchState, OrderStatus, PaymentStatus } from '../../common/types.js';
 import { computeEta } from '../locations/eta.js';
-import { getRiderPosition } from '../locations/service.js';
+import { getActiveRiderPosition } from '../locations/service.js';
 import { compareStreamIds, trackingHub } from './hub.js';
 import { replayTrackingEvents, type TrackingEnvelope } from './publisher.js';
 
@@ -113,25 +113,31 @@ export function registerTrackingRoutes(app: FastifyInstance): void {
     let replaying = true;
     let closed = false;
     let lastSentStreamId: string | null = lastEventId;
+    let terminal = order.status === 'DELIVERED' || order.status === 'CANCELLED';
 
     const safeWrite = (chunk: string) => {
       if (closed || res.writableEnded || res.destroyed) return;
       res.write(chunk);
     };
 
-    const handleLiveEvent = (envelope: TrackingEnvelope) => {
-      if (replaying) {
-        buffer.push(envelope);
-        return;
-      }
+    const sendEvent = (envelope: TrackingEnvelope): boolean => {
       if (lastSentStreamId && compareStreamIds(envelope.id, lastSentStreamId) <= 0) {
-        return;
+        return false;
+      }
+      if (terminal && envelope.event === 'location') return false;
+      if (envelope.event === 'status' &&
+          (envelope.data.status === 'DELIVERED' || envelope.data.status === 'CANCELLED')) {
+        terminal = true;
       }
       lastSentStreamId = envelope.id;
       safeWrite(formatSseFrame(envelope));
+      return true;
     };
 
-    const unsubscribe = await trackingHub.subscribe(orderId, user.sub, handleLiveEvent);
+    const unsubscribe = await trackingHub.subscribe(orderId, user.sub, (event) => {
+      if (replaying) buffer.push(event);
+      else sendEvent(event);
+    });
 
     const heartbeat = setInterval(() => {
       safeWrite(': ping\n\n');
@@ -152,19 +158,13 @@ export function registerTrackingRoutes(app: FastifyInstance): void {
       let sentReplay = false;
       if (lastEventId) {
         const missed = await replayTrackingEvents(orderId, lastEventId).catch(() => []);
-        if (missed.length > 0) {
-          for (const envelope of missed) {
-            lastSentStreamId = envelope.id;
-            safeWrite(formatSseFrame(envelope));
-          }
-          sentReplay = true;
+        for (const envelope of missed) {
+          if (sendEvent(envelope)) sentReplay = true;
         }
       }
 
       if (!sentReplay) {
-        const riderPos = order.assigned_rider_id
-          ? await getRiderPosition(order.assigned_rider_id).catch(() => null)
-          : null;
+        const riderPos = await getActiveRiderPosition(order).catch(() => null);
         const eta = computeEta({
           status: order.status,
           pickup: { lat: order.pickup_lat, lng: order.pickup_lng },
@@ -182,20 +182,14 @@ export function registerTrackingRoutes(app: FastifyInstance): void {
           rider_id: order.assigned_rider_id,
           lat: riderPos?.lat ?? null,
           lng: riderPos?.lng ?? null,
-          eta_minutes: eta.etaMinutes ?? order.eta_minutes,
+          eta_minutes: eta.etaMinutes,
           phase: eta.phase,
           ts: new Date().toISOString(),
         }));
       }
 
       replaying = false;
-      for (const envelope of buffer) {
-        if (lastSentStreamId && compareStreamIds(envelope.id, lastSentStreamId) <= 0) {
-          continue;
-        }
-        lastSentStreamId = envelope.id;
-        safeWrite(formatSseFrame(envelope));
-      }
+      for (const envelope of buffer) sendEvent(envelope);
       buffer.length = 0;
     } catch {
       cleanup();

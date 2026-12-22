@@ -251,7 +251,7 @@ Index: `idx_delay_class_order ON delay_classifications (order_id, created_at DES
 | `riders:geo` | `GEO` (Sorted Set) | Member: `rider_id`, score: geohash of `(lng, lat)` | None (filtered by `riders:last_seen`) | 100 (eval) – 50k (city) |
 | `riders:last_seen` | `ZSET` | Member: `rider_id`, score: Unix ms of last ping | None (pruned when > 1h stale) | 100 – 50k |
 | `rider:pos:{riderId}` | `HASH` | `lat`, `lng`, `speed_kmh`, `heading`, `ts_ms`, `flushed_at_ms` | `300s` | 100 – 50k |
-| `rider:active_orders:{riderId}` | `SET` | Active assigned order IDs (read cache, refreshed on assign/deliver/cancel) | `60s` | Active riders |
+| `rider:active_orders:{riderId}` | `SET` | Assigned order IDs or an idle marker | Active `60s`, idle `15s` | Recently pinging riders |
 | `loc:history:queue` | `LIST` | JSON location samples queued for worker batch insert into `rider_location_history` | None (drained every 5s) | 0 – 1k |
 | `track:order:{orderId}` | `Pub/Sub channel` | JSON SSE event envelope (`id`, `event`, `data`) | Ephemeral | 1 per active SSE viewer |
 | `track:stream:{orderId}` | `STREAM` | Fields: `event`, `data` (monotonic stream ID for `Last-Event-ID`) | `7200s` (`MAXLEN ~ 100`) | Active orders (hundreds–thousands) |
