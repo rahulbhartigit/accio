@@ -76,6 +76,21 @@ describe('M1 authentication', () => {
     expect(invalid.json().error.code).toBe('UNAUTHORIZED');
   });
 
+  it('requires restaurant pickup coordinates before creating an account', async () => {
+    const { email, response } = await register('restaurant');
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error.code).toBe('VALIDATION_ERROR');
+    const valid = await app.inject({
+      method: 'POST', url: '/api/auth/register',
+      payload: { email, role: 'restaurant', name: 'Test Cafe', password: 'password1234', lat: 0, lng: 0 },
+    });
+    expect(valid.statusCode).toBe(201);
+    const id = valid.json().user.id;
+    createdUserIds.push(id);
+    const profile = await db.query('SELECT lat, lng FROM restaurants WHERE id = $1', [id]);
+    expect(profile.rows).toEqual([{ lat: 0, lng: 0 }]);
+  });
+
   it('rejects duplicate email and invalid registration input using the standard envelope', async () => {
     const { email } = await register();
     const duplicate = await app.inject({

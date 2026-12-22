@@ -17,6 +17,9 @@ const registerBody = z.object({
 }).refine((body) => (body.lat === undefined) === (body.lng === undefined), {
   message: 'lat and lng must be provided together',
   path: ['lat'],
+}).refine((body) => body.role !== 'restaurant' || (body.lat !== undefined && body.lng !== undefined), {
+  message: 'Restaurant registration requires pickup coordinates',
+  path: ['lat'],
 });
 
 const loginBody = z.object({
@@ -75,7 +78,7 @@ export function registerAuthRoutes(app: FastifyInstance): void {
 
       if (body.role === 'rider') {
         await client.query('INSERT INTO riders (id, capacity) VALUES ($1, $2)', [user.id, body.capacity ?? 2]);
-      } else if (body.role === 'restaurant' && body.lat !== undefined && body.lng !== undefined) {
+      } else if (body.role === 'restaurant') {
         await client.query(
           'INSERT INTO restaurants (id, name, lat, lng) VALUES ($1, $2, $3, $4)',
           [user.id, body.name, body.lat, body.lng],

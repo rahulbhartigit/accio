@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../src/app.js';
+import { issueToken } from '../../src/common/auth.js';
 import { config } from '../../src/common/config.js';
 import { db } from '../../src/common/db.js';
 import { redis } from '../../src/common/redis.js';
@@ -263,7 +264,35 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
     expect(support).toMatchObject({ lat: null, lng: null, rider_online: null, eta_minutes: eta });
   });
 
-  it('streams snapshot, live location with falling ETA, enforces role auth, and replays via Last-Event-ID', async () => {
+  it('keeps an idle tracking connection alive with SSE comment heartbeats', async () => {
+    const id = await assignOrder('READY');
+    const interval = config.SSE_HEARTBEAT_INTERVAL_MS;
+    const controller = new AbortController();
+    try {
+      config.SSE_HEARTBEAT_INTERVAL_MS = 500;
+      const response = await fetch(`${baseUrl}/api/orders/${id}/track`, {
+        headers: { authorization: `Bearer ${customerToken}` },
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(3000)]),
+      });
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let raw = '';
+      while (!raw.includes(': ping\n\n')) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        raw += decoder.decode(chunk.value, { stream: true });
+      }
+      expect(raw).toContain(': ping\n\n');
+      expect(parseSseChunk(raw).map(e => e.event)).toEqual(['snapshot']);
+    } finally {
+      controller.abort();
+      config.SSE_HEARTBEAT_INTERVAL_MS = interval;
+      await finishOrder(id, 'CANCELLED');
+    }
+  });
+
+  it('streams locations, replays every missed ID once, then sends the live delivery status', async ({ onTestFinished }) => {
     const createRes = await app.inject({
       method: 'POST',
       url: '/api/orders',
@@ -290,6 +319,12 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
     await db.query(`UPDATE orders SET status = 'PICKED_UP', assigned_rider_id = $2, dispatch_state = 'ASSIGNED', picked_up_at = NOW() WHERE id = $1`, [orderId, rider1Id]);
     await setRiderActiveOrder(rider1Id, orderId);
 
+    const stranger = await issueToken({ id: randomUUID(), role: 'customer' });
+    const strangerDenied = await fetch(`${baseUrl}/api/orders/${orderId}/track`, {
+      headers: { authorization: `Bearer ${stranger}` }, signal: AbortSignal.timeout(3000),
+    });
+    expect(strangerDenied.status).toBe(403);
+
     // Restaurant and rider MUST be denied SSE tracking (403)
     const restDenied = await fetch(`${baseUrl}/api/orders/${orderId}/track`, {
       headers: { authorization: `Bearer ${restaurantToken}` },
@@ -303,6 +338,7 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
 
     // Open SSE stream as owning customer
     const controller = new AbortController();
+    onTestFinished(() => controller.abort());
     const sseRes = await fetch(`${baseUrl}/api/orders/${orderId}/track`, {
       headers: { authorization: `Bearer ${customerToken}` },
       signal: controller.signal,
@@ -368,21 +404,36 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
     controller.abort();
 
     const replayController = new AbortController();
+    onTestFinished(() => replayController.abort());
     const replayRes = await fetch(`${baseUrl}/api/orders/${orderId}/track`, {
       headers: {
         authorization: `Bearer ${customerToken}`,
         'last-event-id': resumeId,
       },
-      signal: replayController.signal,
+      signal: AbortSignal.any([replayController.signal, AbortSignal.timeout(4000)]),
     });
     expect(replayRes.status).toBe(200);
     const replayReader = replayRes.body!.getReader();
-    const firstChunk = await replayReader.read();
-    replayController.abort();
-
-    const replayedEvents = parseSseChunk(decoder.decode(firstChunk.value ?? new Uint8Array()));
-    expect(replayedEvents.length).toBeGreaterThanOrEqual(1);
-    expect(replayedEvents.some((e) => e.id === resumeId)).toBe(false);
-    expect(replayedEvents.every((e) => e.event === 'location')).toBe(true);
+    const replayDecoder = new TextDecoder();
+    let raw = '';
+    async function readFrames(count: number) {
+      while (raw.split('\n\n').length <= count) {
+        const chunk = await replayReader.read();
+        if (chunk.done) break;
+        raw += replayDecoder.decode(chunk.value, { stream: true });
+      }
+      return parseSseChunk(raw);
+    }
+    expect(await readFrames(locEvents.length - 1)).toEqual(locEvents.slice(1));
+    const delivered = await app.inject({
+      method: 'POST', url: `/api/orders/${orderId}/status`,
+      headers: { authorization: `Bearer ${rider1Token}` }, payload: { status: 'DELIVERED' },
+    });
+    expect(delivered.statusCode).toBe(200);
+    const events = await readFrames(locEvents.length);
+    expect(events.slice(0, -1)).toEqual(locEvents.slice(1));
+    expect(events.at(-1)).toMatchObject({
+      event: 'status', data: { order_id: orderId, status: 'DELIVERED', eta_minutes: 0 },
+    });
   });
 });

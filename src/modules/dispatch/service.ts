@@ -9,6 +9,7 @@ import {
   pruneOldLocationHistory,
   setRiderActiveOrder,
 } from '../locations/service.js';
+import { pruneExpiredIdempotencyKeys } from '../orders/service.js';
 import { publishTrackingEvent } from '../tracking/publisher.js';
 import {
   cancelOfferTimeoutBestEffort,
@@ -52,7 +53,7 @@ export async function processDispatchJob(orderId: string): Promise<{
   const preRes = await db.query<OrderDispatchRow>(
     `SELECT id, status, assigned_rider_id, dispatch_state, pickup_lat, pickup_lng, dispatch_attempts, dispatch_round
      FROM orders
-     WHERE id = $1`,
+     WHERE id = $1 AND (next_dispatch_at IS NULL OR next_dispatch_at <= clock_timestamp())`,
     [orderId],
   );
   const pre = preRes.rows[0];
@@ -61,7 +62,9 @@ export async function processDispatchJob(orderId: string): Promise<{
   }
 
   const radiusKm = pickRadiusKm(pre.dispatch_attempts);
-  const candidates = await findNearestOnlineRiders(pre.pickup_lat, pre.pickup_lng, radiusKm, 200);
+  // Capacity and round exclusions live in PostgreSQL, so a fixed GEO count
+  // can hide the first eligible rider behind stale or full riders.
+  const candidates = await findNearestOnlineRiders(pre.pickup_lat, pre.pickup_lng, radiusKm, null);
 
   const candidateIds = candidates.map((candidate) => candidate.riderId);
 
@@ -70,7 +73,7 @@ export async function processDispatchJob(orderId: string): Promise<{
     const orderRes = await tx.query<OrderDispatchRow>(
       `SELECT id, status, assigned_rider_id, dispatch_state, pickup_lat, pickup_lng, dispatch_attempts, dispatch_round
        FROM orders
-       WHERE id = $1
+       WHERE id = $1 AND (next_dispatch_at IS NULL OR next_dispatch_at <= clock_timestamp())
        FOR UPDATE`,
       [orderId],
     );
@@ -87,17 +90,21 @@ export async function processDispatchJob(orderId: string): Promise<{
       return { kind: 'ALREADY_OFFERED' as const };
     }
 
+    // Only an offer made after the escalation cooldown opens a new round.
+    const newRound = order.dispatch_state === 'ESCALATED';
+    const round = order.dispatch_round + (newRound ? 1 : 0);
     const eligibility = `
-      FROM riders r
-      WHERE r.id = ANY($1::uuid[]) AND r.active_load < r.capacity
+      FROM unnest($1::uuid[]) WITH ORDINALITY AS c(id, position)
+      JOIN riders r ON r.id = c.id
+      WHERE r.active_load < r.capacity
         AND NOT EXISTS (
           SELECT 1 FROM offers f
           WHERE f.order_id = $2 AND f.rider_id = r.id AND f.attempt_round = $3
         )`;
-    const params = [candidateIds, orderId, order.dispatch_round];
+    const params = [candidateIds, orderId, round];
     const claimed = await tx.query<{ id: string }>(
       `SELECT r.id ${eligibility}
-       ORDER BY array_position($1::uuid[], r.id)
+       ORDER BY c.position
        LIMIT 1 FOR UPDATE OF r SKIP LOCKED`,
       params,
     );
@@ -111,17 +118,22 @@ export async function processDispatchJob(orderId: string): Promise<{
       const contended = !escalate && candidateIds.length > 0 &&
         (await tx.query(`SELECT 1 ${eligibility} LIMIT 1`, params)).rowCount === 1;
       const nextState: DispatchState = escalate ? 'ESCALATED' : 'SEARCHING';
-      await tx.query(
+      const delayMs = escalate ? 30_000 : contended ? 300
+        : Math.min(config.DISPATCH_RETRY_BASE_MS * (2 ** (nextAttempts - 1)), 15_000);
+      const retry = await tx.query<{ version: number }>(
         `UPDATE orders
          SET dispatch_attempts = $2,
              dispatch_state = $3::dispatch_state,
+             next_dispatch_at = clock_timestamp() + $4::int * INTERVAL '1 millisecond',
              version = version + 1,
              updated_at = NOW()
-         WHERE id = $1`,
-        [orderId, nextAttempts, nextState],
+         WHERE id = $1 RETURNING version`,
+        [orderId, nextAttempts, nextState, delayMs],
       );
-      if (contended) return { kind: 'CONTENDED' as const, attempts: nextAttempts };
-      return { kind: 'RETRY' as const, attempts: nextAttempts, escalate };
+      return {
+        kind: contended ? 'CONTENDED' as const : 'RETRY' as const,
+        version: retry.rows[0]!.version, delayMs,
+      };
     }
 
     // Reserve capacity slot atomically at offer creation
@@ -134,18 +146,20 @@ export async function processDispatchJob(orderId: string): Promise<{
       `INSERT INTO offers (order_id, rider_id, status, attempt_round, distance_km, expires_at)
        VALUES ($1, $2, 'CREATED', $3, $4, clock_timestamp() + make_interval(secs => $5::double precision))
        RETURNING id, order_id, rider_id, status, attempt_round, distance_km, expires_at`,
-      [orderId, chosen.riderId, order.dispatch_round, chosen.distanceKm, config.OFFER_TTL_SECONDS],
+      [orderId, chosen.riderId, round, chosen.distanceKm, config.OFFER_TTL_SECONDS],
     );
     const offer = offerRes.rows[0]!;
 
     await tx.query(
       `UPDATE orders
        SET dispatch_state = 'OFFERED',
-           dispatch_attempts = dispatch_attempts + 1,
+           dispatch_round = $2,
+           dispatch_attempts = $3,
+           next_dispatch_at = NULL,
            version = version + 1,
            updated_at = NOW()
        WHERE id = $1`,
-      [orderId],
+      [orderId, round, newRound ? 1 : order.dispatch_attempts + 1],
     );
 
     return { kind: 'OFFERED' as const, offer };
@@ -165,23 +179,11 @@ export async function processDispatchJob(orderId: string): Promise<{
     return { kind: 'OFFERED', offerId: outcome.offer.id, riderId: outcome.offer.rider_id };
   }
 
-  if (outcome.kind === 'CONTENDED') {
-    await enqueueDispatchOrder(orderId, 'CONTENDED', {
-      attemptKey: `cont-${outcome.attempts}`,
-      delayMs: 300,
+  if (outcome.kind === 'CONTENDED' || outcome.kind === 'RETRY') {
+    await enqueueDispatchOrder(orderId, outcome.kind, {
+      attemptKey: `v${outcome.version}`,
+      delayMs: outcome.delayMs,
     });
-    return { kind: 'CONTENDED' };
-  }
-
-  if (outcome.kind === 'RETRY') {
-    const delayMs = outcome.escalate
-      ? 30_000
-      : Math.min(config.DISPATCH_RETRY_BASE_MS * (2 ** Math.max(0, outcome.attempts - 1)), 15_000);
-    await enqueueDispatchOrder(orderId, 'RETRY', {
-      attemptKey: outcome.attempts,
-      delayMs,
-    });
-    return { kind: 'RETRY' };
   }
 
   return { kind: outcome.kind };
@@ -251,19 +253,18 @@ export async function acceptOffer(riderId: string, offerId: string): Promise<{
     );
     const offer = offerRes.rows[0]!;
 
-    // 1. Idempotent repeat accept by the same rider
-    if (offer.status === 'ACCEPTED' && order.assigned_rider_id === riderId) {
-      return { kind: 'OK' as const, orderId: order.id, idempotent: true, status: order.status, eta: order.eta_minutes };
-    }
-    // 2. Order cancelled
+    // Cancellation keeps the historical assignment, but ends acceptance.
     if (order.status === 'CANCELLED') {
       return { kind: 'ORDER_CANCELLED' as const };
     }
-    // 3. Order already assigned to another rider
+    if (offer.status === 'ACCEPTED' && order.assigned_rider_id === riderId) {
+      return { kind: 'OK' as const, orderId: order.id, idempotent: true, status: order.status, eta: order.eta_minutes };
+    }
+    // Order already assigned to another rider
     if (order.assigned_rider_id !== null && order.assigned_rider_id !== riderId) {
       return { kind: 'OFFER_NOT_ACTIVE' as const, reason: 'already_assigned' };
     }
-    // 4. Already expired / declined / cancelled
+    // Already expired / declined / cancelled
     if (offer.status === 'EXPIRED') {
       return { kind: 'OFFER_EXPIRED' as const };
     }
@@ -541,12 +542,13 @@ export async function runSweeperTick(): Promise<{
   }
 
   // 2) READY unassigned orders with no active offer
-  const stuckOrders = await db.query<{ id: string; dispatch_state: DispatchState; dispatch_attempts: number }>(
-    `SELECT o.id, o.dispatch_state, o.dispatch_attempts
+  const stuckOrders = await db.query<{ id: string; version: number }>(
+    `SELECT o.id, o.version
      FROM orders o
      WHERE o.status = 'READY'
        AND o.assigned_rider_id IS NULL
-       AND o.dispatch_state IN ('SEARCHING', 'OFFERED')
+       AND o.dispatch_state IN ('SEARCHING', 'OFFERED', 'ESCALATED')
+       AND (o.next_dispatch_at IS NULL OR o.next_dispatch_at <= NOW())
        AND NOT EXISTS (
          SELECT 1 FROM offers f WHERE f.order_id = o.id AND f.status = 'CREATED'
        )
@@ -555,14 +557,8 @@ export async function runSweeperTick(): Promise<{
   );
   let requeuedOrders = 0;
   for (const row of stuckOrders.rows) {
-    if (row.dispatch_state === 'OFFERED') {
-      await db.query(
-        `UPDATE orders SET dispatch_state = 'SEARCHING', updated_at = NOW() WHERE id = $1 AND dispatch_state = 'OFFERED'`,
-        [row.id],
-      );
-    }
     await enqueueDispatchOrder(row.id, 'SWEEP', {
-      attemptKey: `swp-${row.dispatch_attempts}-${Math.floor(Date.now() / 5_000)}`,
+      attemptKey: `v${row.version}`,
       delayMs: 0,
     });
     requeuedOrders += 1;
@@ -574,6 +570,8 @@ export async function runSweeperTick(): Promise<{
     console.error('Location history flush error', error);
     return 0;
   });
+
+  await pruneExpiredIdempotencyKeys();
 
   // 4) Prune old history roughly every 120 ticks (~10 min at 5s interval)
   if (sweepTickCount % 120 === 0) {

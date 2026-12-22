@@ -51,7 +51,7 @@ Brief contract (exact):
      RETURNING event_id;
      ```
    - If **no row returned** (duplicate event ID — already processed!): commit and return **`200 { "received": true, "status": "duplicate" }`** (idempotent no-op, zero double processing!).
-   - **Order already `CANCELLED`:** update event result to `IGNORED_ORDER_CANCELLED`, mark `payments.status = 'REFUNDED'`, commit, return **`200 { "received": true, "status": "ignored" }`**.
+   - A success for a cancelled order records `IGNORED_ORDER_CANCELLED` and returns `200` with status `ignored`. The first success sets both `orders.payment_status` and `payments.status` to `REFUNDED` in the same transaction. Later events preserve the original provider event ID and timestamps. This is a local refund record. The simulator has no external refund API.
    - **Order already `payment_status = 'SUCCEEDED'` (different event ID for same order):** update event result to `IGNORED_ALREADY_PAID`, commit, return **`200 { "received": true, "status": "duplicate" }`**.
    - **Valid first success:** update `payments` (`status='SUCCEEDED'`, `provider_event_id=event.id`, `paid_at=NOW()`), update `orders` (`payment_status='SUCCEEDED'`, `paid_at=NOW()`, `version++`), update `payment_events.processing_result = 'APPLIED'`, commit.
    - Post-commit: publish `payment` SSE event. Return **`200 { "received": true, "status": "applied" }`**.

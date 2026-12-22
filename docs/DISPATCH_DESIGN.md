@@ -4,53 +4,17 @@ Target workload: **300 concurrent `READY` orders / 100 riders in 2 minutes**, **
 
 ## 1. Trigger & Queue Contract
 
-When an order transitions `ACCEPTED -> READY` (post-commit):
-1. API enqueues BullMQ job on queue **`dispatch-order`**:
-   - `name`: `"dispatch"`
-   - `data`: `{ orderId: string, reason: "READY" | "OFFER_EXPIRED" | "OFFER_DECLINED" | "RETRY" | "SWEEP" }`
-   - `jobId`: `"dispatch:" + orderId` (for initial `READY` dedupe) — for subsequent retries/cascades, use `"dispatch:" + orderId + ":att:" + nextAttempt` so BullMQ doesn't drop a follow-up job while the previous one is still in `completed` retention!
-2. Safety net: every `SWEEPER_INTERVAL_MS` (5s), the worker queries Postgres:
-   ```sql
-   -- 1) Overdue active offers missed by delayed job
-   SELECT id, order_id FROM offers
-   WHERE status = 'CREATED' AND expires_at <= NOW()
-   ORDER BY expires_at ASC LIMIT 200;
+After an order reaches `READY`, the API queues a BullMQ job on `dispatch-order`. The initial job ID is `dispatch-<orderId>`. Expiry and decline jobs include the offer ID. Delayed retries and sweeper replacements use `dispatch-<orderId>-att-v<version>` so concurrent sweeps can share one queued job. Completed and exhausted dispatch jobs are removed to allow later recovery.
 
-   -- 2) READY unassigned orders with no active offer (missed enqueue / Redis restart)
-   SELECT o.id FROM orders o
-   WHERE o.status = 'READY'
-     AND o.assigned_rider_id IS NULL
-     AND o.dispatch_state IN ('SEARCHING', 'OFFERED')
-     AND NOT EXISTS (
-       SELECT 1 FROM offers f WHERE f.order_id = o.id AND f.status = 'CREATED'
-     )
-   ORDER BY o.ready_at ASC LIMIT 200;
-   ```
-   (Plus orders stuck in `OFFERED` with no `CREATED` offer are healed cleanly.)
+Every five seconds by default the worker expires up to 200 overdue offers and checks up to 200 unassigned `READY` orders in `SEARCHING`, `OFFERED` or `ESCALATED`. An order needs a dispatch job when there is no `CREATED` offer and `next_dispatch_at` is null or due. Workers check the deadline again under the order lock. Duplicate jobs cannot spend multiple retries during the same backoff.
 
 ## 2. Candidate Selection & Radius Expansion
 
-Given `order` (`pickup_lat`, `pickup_lng`, `dispatch_round`, `dispatch_attempts`):
-1. **Radius step:** `DISPATCH_RADIUS_STEPS_KM` = `[3, 6, 10, 15]` km.
-   - Index = `min(floor(dispatch_attempts / 2), steps.length - 1)`.
-   - First two attempts try `3 km`, next two `6 km`, then `10 km`, finally `15 km`.
-2. **Redis GEO shortlist:**
-   ```text
-   GEOSEARCH riders:geo FROMLONLAT <pickup_lng> <pickup_lat> BYRADIUS <radiusKm> km ASC COUNT 200 WITHDIST
-   ```
-   Returns up to 200 nearest riders sorted by distance ascending.
-3. **Freshness filter (online check, 60s cutoff):**
-   - Single Redis pipeline `ZSCORE riders:last_seen <riderId>` for the shortlist (or `ZMSCORE` in Redis 6.2+/7 — one round-trip!).
-   - Keep only riders where `nowMs - lastSeenMs <= RIDER_OFFLINE_THRESHOLD_SECONDS * 1000` (60,000 ms).
-4. **Already-offered exclusion (Postgres):**
-   - Fetch `rider_id`s from `offers WHERE order_id = $1 AND attempt_round = $2`.
-   - Filter them out of the shortlist.
-5. **No candidates found:**
-   - Increment `orders.dispatch_attempts`.
-   - If `dispatch_attempts < DISPATCH_MAX_ATTEMPTS` (8):
-     - Enqueue delayed retry on `dispatch-order` with backoff: `delay = min(DISPATCH_RETRY_BASE_MS * 2^attempt, 15000)` ms (2s, 4s, 8s, 15s...).
-   - Else (`dispatch_attempts >= 8`):
-     - If all nearby riders were offered in round 1 and none accepted, either wait 15s & mark `orders.dispatch_state = 'ESCALATED'` (visible in `GET /api/admin/metrics/dispatch` and AI support `NO_RIDER_AVAILABLE`), and keep retrying slowly every 30s (starting a new `dispatch_round` only after `ESCALATED` so riders who timed out once aren't spammed back-to-back during normal waves).
+1. Search within 3, 6, 10 and 15 km by default. Each pair of attempts advances one step, up to the last configured radius.
+2. Redis `GEOSEARCH ... ASC WITHDIST` returns riders throughout that radius. `ZMSCORE` excludes riders with missing or stale heartbeats. A fixed count before these checks could hide an available rider behind stale or full riders.
+3. PostgreSQL uses `WITH ORDINALITY` to preserve distance order. Skip riders at capacity, riders already offered the order this round and rows locked by another transaction.
+4. On a miss, save the deadline and increment the attempt counter in the same transaction. If eligible riders appear locked, retry in 300 ms. Otherwise back off for 2, 4, 8 and then 15 seconds by default.
+5. At the configured miss threshold (eight attempts by default), mark the order `ESCALATED` and retry every 30 seconds. After the cooldown a previously offered rider is eligible again. The first successful offer starts the next round with one attempt. Empty searches leave the round unchanged.
 
 ## 3. Atomic Claim Mechanism — Comparison & Choice
 
@@ -95,115 +59,11 @@ Because no transaction ever acquires `orders` after `riders` or `riders` after `
 
 *(Note: pending offers counting toward capacity is a deliberate conservative choice. It guarantees a rider can accept every offer currently visible in their inbox without ever hitting a surprising "capacity full" error at accept time.)*
 
-## 5. Exact Pseudocode
+## 5. Worker and offer handling
 
-### 5.1 Dispatch Worker (`processDispatchJob(orderId)`)
+### 5.1 Dispatch worker
 
-```ts
-async function processDispatchJob(orderId: string): Promise<void> {
-  // Step 1: Quick read outside tx to get pickup coords & round (re-verified inside tx!)
-  const pre = await db.query(
-    `SELECT id, status, assigned_rider_id, pickup_lat, pickup_lng, dispatch_attempts, dispatch_round
-     FROM orders WHERE id = $1`, [orderId]
-  );
-  if (!pre || pre.status !== 'READY' || pre.assigned_rider_id !== null) return;
-
-  // Step 2: Query Redis GEO for nearest online candidates
-  const radiusKm = pickRadiusKm(pre.dispatch_attempts);
-  const candidates = await locations.findNearestOnlineRiders(
-    pre.pickup_lat, pre.pickup_lng, radiusKm, /* limit */ 200
-  );
-  // Filter out riders already offered in this round
-  const excluded = await getAlreadyOfferedRiderIds(orderId, pre.dispatch_round);
-  const shortlist = candidates.filter(c => !excluded.has(c.riderId));
-
-  // Step 3: Atomic claim in Postgres (strict lock order: orders -> riders)
-  const result = await withTransaction(async (tx) => {
-    const order = await tx.oneOrNull(
-      `SELECT * FROM orders WHERE id = $1 FOR UPDATE`, [orderId]
-    );
-    if (!order || order.status !== 'READY' || order.assigned_rider_id !== null) {
-      return { kind: 'DONE' };
-    }
-    const existingActive = await tx.oneOrNull(
-      `SELECT id FROM offers WHERE order_id = $1 AND status = 'CREATED'`, [orderId]
-    );
-    if (existingActive) return { kind: 'ALREADY_OFFERED' };
-
-    let chosen: { riderId: string; distanceKm: number } | null = null;
-    for (const cand of shortlist) {
-      // SKIP LOCKED prevents blocking behind another order's dispatch tx
-      const rider = await tx.oneOrNull(
-        `SELECT id, capacity, active_load FROM riders
-         WHERE id = $1 AND active_load < capacity
-         FOR UPDATE SKIP LOCKED`,
-        [cand.riderId]
-      );
-      if (!rider) continue;
-      // Double-check unique round exclusion inside lock
-      const dup = await tx.oneOrNull(
-        `SELECT 1 FROM offers WHERE order_id = $1 AND rider_id = $2 AND attempt_round = $3`,
-        [orderId, rider.id, order.dispatch_round]
-      );
-      if (dup) continue;
-      chosen = cand;
-      break;
-    }
-
-    if (!chosen) {
-      const attempts = order.dispatch_attempts + 1;
-      const escalate = attempts >= config.DISPATCH_MAX_ATTEMPTS;
-      await tx.query(
-        `UPDATE orders
-         SET dispatch_attempts = $2,
-             dispatch_state = $3,
-             version = version + 1,
-             updated_at = NOW()
-         WHERE id = $1`,
-        [orderId, attempts, escalate ? 'ESCALATED' : 'SEARCHING']
-      );
-      return { kind: 'RETRY', attempts, escalate };
-    }
-
-    // Reserve capacity slot atomically
-    await tx.query(
-      `UPDATE riders SET active_load = active_load + 1 WHERE id = $1`, [chosen.riderId]
-    );
-
-    const offer = await tx.one(
-      `INSERT INTO offers (order_id, rider_id, status, attempt_round, distance_km, expires_at)
-       VALUES ($1, $2, 'CREATED', $3, $4, clock_timestamp() + ($5 || ' seconds')::interval)
-       RETURNING *`,
-      [orderId, chosen.riderId, order.dispatch_round, chosen.distanceKm, config.OFFER_TTL_SECONDS]
-    );
-
-    await tx.query(
-      `UPDATE orders
-       SET dispatch_state = 'OFFERED',
-           dispatch_attempts = dispatch_attempts + 1,
-           version = version + 1,
-           updated_at = NOW()
-       WHERE id = $1`,
-      [orderId]
-    );
-
-    return { kind: 'OFFERED', offer };
-  });
-
-  // Step 4: Post-commit side effects (outside DB tx)
-  if (result.kind === 'OFFERED') {
-    await enqueueOfferTimeout(result.offer.id, config.OFFER_TTL_SECONDS * 1000);
-    await tracking.publishOfferEvent(orderId, result.offer);
-  } else if (result.kind === 'RETRY') {
-    const delay = result.escalate
-      ? 30_000
-      : Math.min(config.DISPATCH_RETRY_BASE_MS * Math.pow(2, result.attempts - 1), 15_000);
-    await enqueueDispatchRetry(orderId, result.attempts, delay);
-  }
-}
-```
-
-The worker claims one eligible rider in GEO distance order with a single `FOR UPDATE SKIP LOCKED` query. On a miss, an unlocked eligibility check distinguishes apparent lock contention from full capacity. Contention triggers a 300 ms retry. Every miss advances the attempt count, so a full pool expands the search radius and persistent contention eventually triggers escalation.
+See [processDispatchJob](../src/modules/dispatch/service.ts) for the transaction and [dispatch-race.test.ts](../tests/integration/dispatch-race.test.ts) for the recovery tests. The worker reads coordinates before querying Redis, then locks the order and checks eligibility again. A successful claim reserves capacity, inserts one active offer and clears the retry deadline in one transaction. The worker queues the timeout after commit. If it crashes between those operations, the sweeper expires the overdue offer.
 
 ### 5.2 Accept Offer (`POST /api/riders/:id/offers/:offerId/accept`)
 
@@ -228,13 +88,12 @@ async function acceptOffer(riderId: string, offerId: string) {
       `SELECT * FROM offers WHERE id = $1 FOR UPDATE`, [offerId]
     );
 
-    // 1. Idempotent duplicate accept by same rider
-    if (offer.status === 'ACCEPTED' && order.assigned_rider_id === riderId) {
-      return { kind: 'OK', offer, order, idempotent: true };
-    }
-    // 2. Order cancelled
+    // Cancellation takes precedence over a historical acceptance.
     if (order.status === 'CANCELLED') {
       return { kind: 'ORDER_CANCELLED' };
+    }
+    if (offer.status === 'ACCEPTED' && order.assigned_rider_id === riderId) {
+      return { kind: 'OK', offer, order, idempotent: true };
     }
     // 3. Order already assigned to another rider (defensive)
     if (order.assigned_rider_id !== null && order.assigned_rider_id !== riderId) {
@@ -356,12 +215,12 @@ stateDiagram-v2
 | Case | HTTP | `error.code` | Side Effect |
 |---|---:|---|---|
 | Valid accept before `expires_at` | `200` | — | `offer=ACCEPTED`, `order.assigned_rider_id=rider`, timeout job cancelled best-effort |
-| Duplicate accept (same rider, already `ACCEPTED`) | `200` | — | Idempotent no-op |
+| Duplicate accept (same rider, already `ACCEPTED`, order still valid) | `200` | — | Idempotent no-op |
 | Late accept (`clock_timestamp() >= expires_at`, delayed job not yet run) | `409` | `OFFER_EXPIRED` | Commits `EXPIRED`, `active_load--`, enqueues next dispatch |
 | Late accept (already `EXPIRED` by worker/sweeper) | `409` | `OFFER_EXPIRED` | No-op |
 | Order already assigned to another rider | `409` | `OFFER_NOT_ACTIVE` | No-op |
 | Wrong rider JWT / offer belongs to another rider | `403` | `FORBIDDEN` | No-op |
-| Order cancelled before accept | `409` | `ORDER_CANCELLED` | No-op |
+| Order cancelled before accept or replay | `409` | `ORDER_CANCELLED` | No-op |
 | Offer already declined | `409` | `OFFER_NOT_ACTIVE` | No-op |
 | Unknown `offerId` | `404` | `NOT_FOUND` | No-op |
 

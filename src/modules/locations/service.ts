@@ -183,7 +183,7 @@ export async function findNearestOnlineRiders(
   pickupLat: number,
   pickupLng: number,
   radiusKm: number,
-  limit = 30,
+  limit: number | null = 30,
   nowMs = Date.now(),
 ): Promise<CandidateRider[]> {
   const raw = (await redis.geosearch(
@@ -195,8 +195,6 @@ export async function findNearestOnlineRiders(
     radiusKm,
     'km',
     'ASC',
-    'COUNT',
-    limit,
     'WITHDIST',
   )) as Array<[string, string]>;
 
@@ -218,6 +216,7 @@ export async function findNearestOnlineRiders(
       distanceKm: Number(entry[1]),
       lastSeenMs,
     });
+    if (limit !== null && candidates.length >= limit) break;
   }
   return candidates;
 }

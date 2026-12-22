@@ -80,10 +80,18 @@ export async function processPaymentWebhook(
         `UPDATE payment_events SET processing_result = 'IGNORED_ORDER_CANCELLED' WHERE event_id = $1`,
         [payload.id],
       );
-      await tx.query(
-        `UPDATE payments SET status = 'REFUNDED', provider_event_id = $2, updated_at = NOW() WHERE order_id = $1`,
-        [order.id, payload.id],
-      );
+      if (order.payment_status !== 'REFUNDED') {
+        await tx.query(
+          `UPDATE payments SET status = 'REFUNDED', provider_event_id = COALESCE(provider_event_id, $2),
+           paid_at = COALESCE(paid_at, NOW()), updated_at = NOW() WHERE order_id = $1`,
+          [order.id, payload.id],
+        );
+        await tx.query(
+          `UPDATE orders SET payment_status = 'REFUNDED', paid_at = COALESCE(paid_at, NOW()),
+           version = version + 1, updated_at = NOW() WHERE id = $1`,
+          [order.id],
+        );
+      }
       return { status: 'ignored' as const, emitPayment: false };
     }
 

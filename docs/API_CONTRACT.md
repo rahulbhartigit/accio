@@ -81,6 +81,7 @@ Must include **`id`**, **`status`**, and **`total`** (exact brief requirement).
 ### 4.1 Auth
 
 #### `POST /api/auth/register` (Public)
+- Restaurants must supply both pickup coordinates. Customers and riders can omit both. Zero is a valid latitude or longitude.
 - Body: `{ "name": string, "email": string, "password": string (min 8), "role": "customer"|"restaurant"|"rider", "lat"?: number, "lng"?: number, "capacity"?: number }` (admin creation restricted to DB seed/env).
 - `201`: `{ "user": { "id", "name", "email", "role" }, "token": "<jwt>" }`
 - Errors: `400 VALIDATION_ERROR`, `409 DUPLICATE_EMAIL`.
@@ -107,16 +108,13 @@ Must include **`id`**, **`status`**, and **`total`** (exact brief requirement).
 - **Idempotency-Key semantics:**
   1. Missing header -> `400 MISSING_IDEMPOTENCY_KEY`.
   2. Canonicalize body (sorted keys) -> SHA-256 `request_hash`.
-  3. Inside single DB tx: `INSERT INTO idempotency_keys (actor_id, idempotency_key, request_hash) VALUES (...) ON CONFLICT (actor_id, idempotency_key) DO NOTHING RETURNING *`.
-  4. If inserted: create `orders` (`status='PLACED'`, `payment_status='PENDING'`), `order_items`, `payments` (`PENDING`), `order_status_history`, update `idempotency_keys` with `response_status=201` + `response_body`, commit, return `201`.
-  5. If conflict (already exists — concurrent request waits on row lock via `SELECT ... FOR UPDATE`):
-     - If `request_hash` matches -> return exact cached `response_status` (`201` or `200`? Return `200` or stored `201` with header `Idempotency-Replayed: true`; returning **exact original `response_status` (`201`) and body** strictly satisfies "returns the original response (same order id)").
-     - If `request_hash` differs -> `409 IDEMPOTENCY_CONFLICT`.
-  6. Concurrent identical requests: Postgres PK lock serializes them so **exactly one order** is created and both receive the identical `order.id`.
+  3. Claim the key for this customer in the order transaction. The first request creates the order, its items, the pending payment and the initial status history. Save the response for 24 hours.
+  4. While the key is active, identical retries return the original `201` response with `Idempotency-Replayed: true`. A different payload returns `409 IDEMPOTENCY_CONFLICT`.
+  5. After expiry, the next successful request creates a new order and starts a fresh 24-hour window. The unique key serializes competing requests, including renewals. Earlier orders remain intact.
 - `201`: Canonical Order JSON (with `id`, `status: "PLACED"`, `total`).
 - Errors: `400`, `401`, `403`, `404` (unknown restaurant), `409 IDEMPOTENCY_CONFLICT`.
 
-#### `GET /api/orders/:id` (Roles: `customer` own, `restaurant` own, `rider` assigned or offered, `admin`)
+#### `GET /api/orders/:id` (Roles: `customer` own, `restaurant` own, `rider` assigned or holding an unexpired active offer, `admin`)
 - `200`: Canonical Order JSON.
 - Errors: `401`, `403 FORBIDDEN`, `404 NOT_FOUND`.
 
@@ -157,7 +155,7 @@ Must include **`id`**, **`status`**, and **`total`** (exact brief requirement).
 #### `POST /api/riders/:id/offers/:offerId/accept` (Role: `rider` own `:id`)
 - No body required.
 - Outcomes:
-  - `200`: `{ "offer_id": "uuid", "order_id": "uuid", "status": "ACCEPTED", "assigned_rider_id": "uuid" }` (also idempotent `200` if already accepted by this same rider).
+  - `200`: `{ "offer_id": "uuid", "order_id": "uuid", "status": "ACCEPTED", "assigned_rider_id": "uuid" }` (also idempotent `200` if already accepted by this same rider unless the order was cancelled).
   - `409 OFFER_EXPIRED`: past `expires_at` or already expired (commits expiry & triggers reassignment if not yet done).
   - `409 OFFER_NOT_ACTIVE`: declined/cancelled/already assigned to another rider.
   - `409 ORDER_CANCELLED`: order was cancelled.
@@ -213,7 +211,8 @@ Must include **`id`**, **`status`**, and **`total`** (exact brief requirement).
   - `200`: `{ "received": true, "status": "applied" | "duplicate" | "ignored" }`
   - `400`: `VALIDATION_ERROR` or `PAYMENT_AMOUNT_MISMATCH`
   - `401`: `INVALID_WEBHOOK_SIGNATURE` (bad format, bad HMAC, stale/future timestamp beyond `WEBHOOK_TOLERANCE_SECONDS`)
-  - `404`: `NOT_FOUND` (if `order_id` unknown — or wait: returning `200 {"received": true, "status": "ignored"}` prevents infinite provider retries; let's return `404` on unknown order so eval tests checking unknown-order rejection pass clearly, documented in `PAYMENTS_AND_SECURITY.md`).
+  - Unknown orders return `404 NOT_FOUND`.
+  - A first success after cancellation returns `200` with status `ignored`. The order stays cancelled. Both tables show `REFUNDED`. The payment row retains the first successful event ID.
 
 ### 4.6 AI Support & Ops Delays
 

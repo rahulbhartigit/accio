@@ -26,8 +26,10 @@ export function getDispatchQueue(): Queue<DispatchJobData> {
       defaultJobOptions: {
         attempts: 3,
         backoff: { type: 'exponential', delay: 500 },
-        removeOnComplete: 1_000,
-        removeOnFail: 5_000,
+        // A sweeper must be able to reuse a version's job ID after an
+        // early run or an exhausted retry, even if no order update committed.
+        removeOnComplete: true,
+        removeOnFail: true,
       },
     });
   }

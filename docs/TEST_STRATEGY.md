@@ -33,8 +33,11 @@ Integration tests run against **real PostgreSQL 16 + Redis 7** (local Docker Com
 7. **Timeout cascade (use short `OFFER_TTL_SECONDS=1` in test):** rider 1 ignores offer -> after ~1.5s offer 1 is `EXPIRED`, rider 2 receives offer 2 -> rider 2 accepts -> order assigned to rider 2.
 8. **Offline rider exclusion:** seed rider A with `last_seen` 61s ago and rider B 5s ago (B farther than A) -> dispatch picks **B**, never A.
 9. **Wrong rider accept / already assigned:** rider B calls accept on rider A's offer -> `403 FORBIDDEN`.
+10. Remove an escalated order's delayed job and run the sweeper before and after its deadline. Two simultaneous sweeps must queue one retry. A real worker must issue the next offer in a new round.
+11. Race cancellation against acceptance and test each possible ordering separately. Verify refund consistency, refusal of late accepts and preservation of the rider's other reservation.
+12. Put 200 stale GEO entries ahead of the first available rider. Verify dispatch reaches that rider.
 
-### 2.2 State Machine & Idempotency (`state-machine.test.ts`, `idempotency.test.ts`)
+### 2.2 State Machine & Idempotency (`state-machine.test.ts`, `orders-payments.test.ts`)
 - Exhaustive table test over all `6 x 6` `(from, to)` pairs verifying legal pass / illegal `409 INVALID_TRANSITION`.
 - `PLACED -> ACCEPTED` before payment -> `409 PAYMENT_REQUIRED`.
 - Customer cancel `READY` order: passes when unassigned, `409` once rider assigned; restaurant cancel `READY` with pending offer releases rider `active_load`.
@@ -44,8 +47,12 @@ Integration tests run against **real PostgreSQL 16 + Redis 7** (local Docker Com
   - Same key + same body (**20 concurrent requests**) -> all return the exact same `order.id`, only 1 row in DB.
   - Same key + different body -> `409 IDEMPOTENCY_CONFLICT`.
   - Missing header -> `400 MISSING_IDEMPOTENCY_KEY`.
+  - Race two payloads across 20 requests after expiry. Exactly one renewal wins and the previous order remains available.
+  - Prune expired keys and verify that live replay responses and previous orders survive.
 
-### 2.3 Payment Webhook (`payments.integration.test.ts`)
+### 2.3 Payment Webhook (`orders-payments.test.ts`)
+- Race payment retries with cancellation and with distinct event IDs. The first successful event retains its provider ID. Both tables agree on the refund.
+- Upgrade the previous schema with a mismatched refund and verify the repair leaves unrelated rows unchanged in `recovery-migration.test.ts`.
 - Valid HMAC over exact raw bytes (including pretty-printed whitespace / reordered keys!) -> `200`, `payment_status = 'SUCCEEDED'`.
 - Wrong secret -> `401 INVALID_WEBHOOK_SIGNATURE`.
 - Tampered 1 byte in body -> `401 INVALID_WEBHOOK_SIGNATURE`.
@@ -56,11 +63,11 @@ Integration tests run against **real PostgreSQL 16 + Redis 7** (local Docker Com
 - Amount mismatch (`amount: 1` when `order.total === 45000`) -> `400 PAYMENT_AMOUNT_MISMATCH`, remains `PENDING`.
 - Unknown `order_id` -> `404 NOT_FOUND`.
 
-### 2.4 Location & SSE Tracking (`locations.integration.test.ts`, `tracking-sse.integration.test.ts`)
+### 2.4 Location & SSE Tracking (`locations-tracking.test.ts`)
 - Invalid lat (`91`) / lng (`181`) -> `400`. Rider A posting to rider B's `:id` -> `403`.
 - Open SSE stream with customer JWT -> receives `snapshot`; unauthorized customer -> `403`.
 - Trigger `status` change + 3 rider `location` pings moving toward restaurant/customer -> SSE stream receives `status` and `location` events with finite numeric `eta_minutes` in `[1, 120]`, trending downward.
-- Disconnect and reconnect with `Last-Event-ID` -> missed events replayed with zero duplicates.
+- Reconnect with `Last-Event-ID`, verify every missed location in order exactly once, then receive the live delivery status. An idle stream must send a `: ping` comment.
 - Verify headers: `content-type: text/event-stream`, `x-accel-buffering: no`.
 
 ### 2.5 AI Support & Bonus Rate Limiter

@@ -94,7 +94,8 @@ ALTER TABLE riders
 | `dropoff_lng` | `DOUBLE PRECISION` | `NOT NULL` | |
 | `eta_minutes` | `DOUBLE PRECISION` | nullable | Latest computed ETA |
 | `dispatch_attempts` | `INTEGER` | `NOT NULL DEFAULT 0` | Counter for backoff/escalation |
-| `dispatch_round` | `INTEGER` | `NOT NULL DEFAULT 1` | Incremented only if full wave exhausted |
+| `dispatch_round` | `INTEGER` | `NOT NULL DEFAULT 1` | Incremented on the first offer after an escalation cooldown |
+| `next_dispatch_at` | `TIMESTAMPTZ` | nullable | Earliest dispatch retry. NULL allows an immediate attempt for eligible orders. |
 | `cancelled_reason` | `TEXT` | nullable | |
 | `cancelled_by` | `UUID` | nullable `REFERENCES users(id)` | |
 | `version` | `INTEGER` | `NOT NULL DEFAULT 1` | Optimistic concurrency guard (complement to `FOR UPDATE`) |
@@ -216,6 +217,8 @@ CREATE INDEX idx_offers_created_expires
 
 Primary key: `PRIMARY KEY (actor_id, idempotency_key)`.
 
+The sweeper deletes up to 500 expired keys per tick with `FOR UPDATE SKIP LOCKED`. A request can renew an expired key immediately, even before cleanup. Deleting a key preserves its order.
+
 ### `rider_location_history` (Sampled, Not Every Ping)
 
 | Column | Type | Constraints | Notes |
@@ -255,8 +258,8 @@ Index: `idx_delay_class_order ON delay_classifications (order_id, created_at DES
 | `loc:history:queue` | `LIST` | JSON location samples queued for worker batch insert into `rider_location_history` | None (drained every 5s) | 0 – 1k |
 | `track:order:{orderId}` | `Pub/Sub channel` | JSON SSE event envelope (`id`, `event`, `data`) | Ephemeral | 1 per active SSE viewer |
 | `track:stream:{orderId}` | `STREAM` | Fields: `event`, `data` (monotonic stream ID for `Last-Event-ID`) | `7200s` (`MAXLEN ~ 100`) | Active orders (hundreds–thousands) |
-| `bull:dispatch-order:*` | BullMQ internal | Immediate/backoff dispatch jobs (`jobId: dispatch:<orderId>`) | `removeOnComplete: 1000`, `removeOnFail: 5000` | Tens–thousands |
-| `bull:offer-timeout:*` | BullMQ internal | Delayed 30s timeout jobs (`jobId: timeout:<offerId>`) | `removeOnComplete: 1000` | Active offers (~100–2000) |
+| `bull:dispatch-order:*` | BullMQ internal | Initial `dispatch-<orderId>`, retry and sweep `dispatch-<orderId>-att-v<version>` | Removed on completion or final failure | Tens–thousands |
+| `bull:offer-timeout:*` | BullMQ internal | Delayed 30s timeout jobs (`timeout-<offerId>`) | `removeOnComplete: 1000` | Active offers (~100–2000) |
 | `rl:{scope}:{key}` | `STRING` | Fixed/sliding counter for `@fastify/rate-limit` | `60s` | Active clients |
 
 ## 4. Correctness Constraint Summary

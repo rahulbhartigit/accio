@@ -82,13 +82,13 @@ sequenceDiagram
 
     R->>API: POST /api/orders/:id/status {status: READY}
     API->>PG: Tx: ACCEPTED->READY, dispatch_state=SEARCHING
-    API->>Q: Enqueue dispatch-order (jobId: dispatch:orderId)
+    API->>Q: Enqueue dispatch-order (dispatch-orderId)
     API-->>R: 200 {id, status: READY}
 
     W->>Q: Pop dispatch-order
     W->>Q: GEOSEARCH + ZSCORE online riders in radius
     W->>PG: Tx: lock order -> lock nearest free rider -> active_load++ -> insert offer (CREATED, +30s)
-    W->>Q: Enqueue offer-timeout (delay 30s, jobId: timeout:offerId)
+    W->>Q: Enqueue offer-timeout (delay 30s, timeout-offerId)
     W->>Q: Publish offer.created
 
     D->>API: GET /api/riders/:id/offers

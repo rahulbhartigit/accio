@@ -109,6 +109,18 @@ async function fetchOrderItems(client: Pick<PoolClient, 'query'>, orderId: strin
   return rows;
 }
 
+export async function pruneExpiredIdempotencyKeys(): Promise<number> {
+  const deleted = await db.query(
+    `WITH expired AS (
+       SELECT actor_id, idempotency_key FROM idempotency_keys
+       WHERE expires_at <= NOW() ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED
+     )
+     DELETE FROM idempotency_keys k USING expired e
+     WHERE k.actor_id = e.actor_id AND k.idempotency_key = e.idempotency_key`,
+  );
+  return deleted.rowCount ?? 0;
+}
+
 export async function createOrder(
   customerId: string,
   idempotencyKey: string,
@@ -135,15 +147,21 @@ export async function createOrder(
   const currency = input.currency ?? 'INR';
 
   const result = await withTransaction(async (tx) => {
-    const insertedKey = await tx.query<{ actor_id: string }>(
+    // The unique row lock serializes renewal as well as first use. An
+    // unexpired conflict stays locked for the replay check below.
+    const claimedKey = await tx.query<{ actor_id: string }>(
       `INSERT INTO idempotency_keys (actor_id, idempotency_key, request_hash)
        VALUES ($1, $2, $3)
-       ON CONFLICT (actor_id, idempotency_key) DO NOTHING
+       ON CONFLICT (actor_id, idempotency_key) DO UPDATE
+         SET request_hash = EXCLUDED.request_hash, order_id = NULL,
+             response_status = NULL, response_body = NULL,
+             created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at
+         WHERE idempotency_keys.expires_at <= clock_timestamp()
        RETURNING actor_id`,
       [customerId, idempotencyKey, requestHash],
     );
 
-    if (insertedKey.rowCount === 0) {
+    if (claimedKey.rowCount === 0) {
       // Concurrent or repeated request — lock row until creator commits
       const existing = await tx.query<{
         request_hash: string;
@@ -271,7 +289,8 @@ export async function getOrderById(
 
   if (!authorized && actorRole === 'rider') {
     const offered = await db.query(
-      `SELECT 1 FROM offers WHERE order_id = $1 AND rider_id = $2 AND status IN ('CREATED', 'ACCEPTED') LIMIT 1`,
+      `SELECT 1 FROM offers WHERE order_id = $1 AND rider_id = $2
+       AND status = 'CREATED' AND expires_at > clock_timestamp() LIMIT 1`,
       [orderId, actorId],
     );
     authorized = (offered.rowCount ?? 0) > 0;
@@ -386,6 +405,7 @@ export async function transitionOrderStatus(
       } else if (toStatus === 'CANCELLED') {
         updates.push(
           "dispatch_state = 'IDLE'",
+          'next_dispatch_at = NULL',
           'eta_minutes = NULL',
           'cancelled_at = NOW()',
           `cancelled_by = $${params.length + 1}::uuid`,

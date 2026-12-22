@@ -6,8 +6,8 @@ import { issueToken } from '../../src/common/auth.js';
 import { config } from '../../src/common/config.js';
 import { db } from '../../src/common/db.js';
 import { redis } from '../../src/common/redis.js';
-import { closeDispatchQueues } from '../../src/modules/dispatch/queues.js';
-import { acceptOffer, expireOffer, processDispatchJob } from '../../src/modules/dispatch/service.js';
+import { closeDispatchQueues, getDispatchQueue } from '../../src/modules/dispatch/queues.js';
+import { acceptOffer, expireOffer, processDispatchJob, runSweeperTick } from '../../src/modules/dispatch/service.js';
 import { startDispatchWorkers, type WorkerHandle } from '../../src/modules/dispatch/worker-runtime.js';
 import { REDIS_KEYS, seedRiderLocation } from '../../src/modules/locations/service.js';
 
@@ -67,6 +67,119 @@ describe('G1 Dispatch correctness & race tests', () => {
     return id;
   }
 
+  async function makeRetryDue(orderId: string) {
+    await db.query("UPDATE orders SET next_dispatch_at = NOW() - INTERVAL '1 second' WHERE id = $1", [orderId]);
+  }
+
+  it('recovers a lost escalated retry only after cooldown and starts a new round', async () => {
+    const cust = await seedActor('customer', 12, 77);
+    const rest = await seedActor('restaurant', 12, 77);
+    const rider = await seedActor('rider', 12, 77, 1);
+    const orderId = await seedReadyOrder(cust.id, rest.id, 12, 77);
+    const { offerId } = await processDispatchJob(orderId);
+    await db.query('UPDATE offers SET expires_at = NOW() WHERE id = $1', [offerId]);
+    expect((await expireOffer(offerId!)).expired).toBe(true);
+    const queue = getDispatchQueue();
+    const jobs = async () => (await queue.getJobs(['waiting', 'delayed'])).filter(j => j.data.orderId === orderId);
+    // Handle the expiry job manually so we can simulate losing the delayed retry.
+    await (await jobs())[0]!.remove();
+    await db.query('UPDATE orders SET dispatch_attempts = $2 WHERE id = $1', [orderId, config.DISPATCH_MAX_ATTEMPTS - 1]);
+    expect((await processDispatchJob(orderId)).kind).toBe('RETRY');
+    const delayed = await jobs();
+    expect(delayed).toHaveLength(1);
+    expect(delayed[0]!.delay).toBe(30_000);
+    await delayed[0]!.remove();
+    await runSweeperTick();
+    expect(await jobs()).toHaveLength(0);
+    expect((await processDispatchJob(orderId)).kind).toBe('DONE');
+
+    await makeRetryDue(orderId);
+    await Promise.all([runSweeperTick(), runSweeperTick()]);
+    expect(await jobs()).toHaveLength(1);
+    const worker = startDispatchWorkers({ enableSweeper: false });
+    try {
+      await vi.waitFor(async () => {
+        const result = await db.query(
+          `SELECT f.rider_id, f.attempt_round, o.dispatch_round, o.dispatch_attempts, o.next_dispatch_at, r.active_load
+           FROM offers f JOIN orders o ON o.id = f.order_id JOIN riders r ON r.id = f.rider_id
+           WHERE o.id = $1 AND f.status = 'CREATED'`, [orderId],
+        );
+        expect(result.rows).toEqual([{
+          rider_id: rider.id, attempt_round: 2, dispatch_round: 2, dispatch_attempts: 1, next_dispatch_at: null, active_load: 1,
+        }]);
+      }, { timeout: 3000 });
+    } finally {
+      await worker.close();
+    }
+  });
+
+  it('does not let 200 closer stale GEO entries hide an available rider', async () => {
+    const cust = await seedActor('customer', 13, 77);
+    const rest = await seedActor('restaurant', 13, 77);
+    const rider = await seedActor('rider', 13.01, 77);
+    const orderId = await seedReadyOrder(cust.id, rest.id, 13, 77);
+    const stale = Array.from({ length: 200 }, () => randomUUID());
+    try {
+      const pipeline = redis.pipeline();
+      for (const id of stale) pipeline.geoadd(REDIS_KEYS.ridersGeo, 77, 13, id);
+      await pipeline.exec();
+      expect((await processDispatchJob(orderId)).riderId).toBe(rider.id);
+    } finally {
+      await redis.zrem(REDIS_KEYS.ridersGeo, ...stale);
+    }
+  });
+
+  it.each(['before', 'after', 'concurrent'])('releases one reservation when cancelling %s acceptance', async (timing) => {
+    const lat = { before: 14, after: 15, concurrent: 16 }[timing]!;
+    const cust = await seedActor('customer', lat, 77);
+    const rest = await seedActor('restaurant', lat, 77);
+    const rider = await seedActor('rider', lat, 77);
+    const other = await seedActor('rider', lat + 0.5, 77);
+    const orderId = await seedReadyOrder(cust.id, rest.id, lat, 77);
+    await db.query("INSERT INTO payments (order_id, amount, status) VALUES ($1, 25000, 'SUCCEEDED')", [orderId]);
+    const { offerId } = await processDispatchJob(orderId);
+    const second = await seedReadyOrder(cust.id, rest.id, lat, 77);
+    expect((await processDispatchJob(second)).riderId).toBe(rider.id);
+    const accept = (actor = rider) => app.inject({
+      method: 'POST', url: `/api/riders/${actor.id}/offers/${offerId}/accept`,
+      headers: { authorization: `Bearer ${actor.token}` },
+    });
+    const cancel = (actor = rest) => app.inject({
+      method: 'POST', url: `/api/orders/${orderId}/status`,
+      headers: { authorization: `Bearer ${actor.token}` }, payload: { status: 'CANCELLED' },
+    });
+    expect((await accept(other)).statusCode).toBe(403);
+    let acceptedFirst = timing === 'after';
+    if (timing === 'concurrent') {
+      const [cancelled, accepted] = await Promise.all([cancel(), accept()]);
+      expect(cancelled.statusCode).toBe(200);
+      expect([200, 409]).toContain(accepted.statusCode);
+      acceptedFirst = accepted.statusCode === 200;
+      if (!acceptedFirst) expect(accepted.json().error.code).toBe('ORDER_CANCELLED');
+    } else {
+      if (timing === 'after') {
+        expect((await accept()).statusCode).toBe(200);
+        expect((await cancel(cust)).statusCode).toBe(409);
+      }
+      expect((await cancel()).statusCode).toBe(200);
+    }
+    const late = await accept();
+    expect(late.statusCode).toBe(409);
+    expect(late.json().error.code).toBe('ORDER_CANCELLED');
+    expect((await expireOffer(offerId!)).expired).toBe(false);
+    expect((await processDispatchJob(orderId)).kind).toBe('DONE');
+    const final = await db.query(
+      `SELECT o.status, o.dispatch_state, o.payment_status, p.status AS payment, r.active_load,
+              f.status AS offer, o.assigned_rider_id
+       FROM orders o JOIN offers f ON f.order_id = o.id JOIN riders r ON r.id = f.rider_id
+       JOIN payments p ON p.order_id = o.id WHERE o.id = $1`, [orderId],
+    );
+    expect(final.rows).toEqual([{
+      status: 'CANCELLED', dispatch_state: 'IDLE', payment_status: 'REFUNDED', payment: 'REFUNDED', active_load: 1,
+      offer: acceptedFirst ? 'ACCEPTED' : 'CANCELLED', assigned_rider_id: acceptedFirst ? rider.id : null,
+    }]);
+  });
+
   it('creates exactly one offer when 5 workers race on the same order', async () => {
     const cust = await seedActor('customer', 28.70, 77.20);
     const rest = await seedActor('restaurant', 28.70, 77.20);
@@ -95,6 +208,28 @@ describe('G1 Dispatch correctness & race tests', () => {
     expect(body.offers[0]).toEqual({ offer_id: offers.rows[0]!.id, order_id: orderId });
   });
 
+  it('releases the assigned rider exactly once when two delivery requests race', async () => {
+    const cust = await seedActor('customer', 17, 77);
+    const rest = await seedActor('restaurant', 17, 77);
+    const rider = await seedActor('rider', 17, 77);
+    const orderId = await seedReadyOrder(cust.id, rest.id, 17, 77);
+    const { offerId } = await processDispatchJob(orderId);
+    await acceptOffer(rider.id, offerId!);
+    const transition = (status: string) => app.inject({
+      method: 'POST', url: `/api/orders/${orderId}/status`,
+      headers: { authorization: `Bearer ${rider.token}` }, payload: { status },
+    });
+    expect((await transition('PICKED_UP')).statusCode).toBe(200);
+    const delivered = await Promise.all([transition('DELIVERED'), transition('DELIVERED')]);
+    expect(delivered.map(r => r.statusCode).sort()).toEqual([200, 409]);
+    const result = await db.query(
+      `SELECT o.status, o.eta_minutes, r.active_load FROM orders o JOIN riders r ON r.id = o.assigned_rider_id
+       WHERE o.id = $1`, [orderId],
+    );
+    expect(result.rows).toEqual([{ status: 'DELIVERED', eta_minutes: 0, active_load: 0 }]);
+    expect(await redis.sismember(REDIS_KEYS.riderActiveOrders(rider.id), orderId)).toBe(0);
+  });
+
   it('respects capacity=1 when 5 orders race for the same single rider', async () => {
     const cust = await seedActor('customer', 28.80, 77.20);
     const rest = await seedActor('restaurant', 28.80, 77.20);
@@ -119,8 +254,12 @@ describe('G1 Dispatch correctness & race tests', () => {
     expect((await processDispatchJob(first)).riderId).toBe(near.id);
 
     const next = await seedReadyOrder(cust.id, rest.id, 22, 77);
+    const attempts = await Promise.all(Array.from({ length: 5 }, () => processDispatchJob(next)));
+    expect(attempts.filter(a => a.kind === 'RETRY')).toHaveLength(1);
+    expect(attempts.filter(a => a.kind === 'DONE')).toHaveLength(4);
+    await makeRetryDue(next);
     expect((await processDispatchJob(next)).kind).toBe('RETRY');
-    expect((await processDispatchJob(next)).kind).toBe('RETRY');
+    await makeRetryDue(next);
     expect(await processDispatchJob(next)).toMatchObject({ kind: 'OFFERED', riderId: far.id });
   });
 
@@ -134,13 +273,17 @@ describe('G1 Dispatch correctness & race tests', () => {
       await blocker.query('BEGIN');
       await blocker.query('SELECT id FROM riders WHERE id = $1 FOR UPDATE', [rider.id]);
       expect((await processDispatchJob(orderId)).kind).toBe('CONTENDED');
-      for (let i = 1; i < config.DISPATCH_MAX_ATTEMPTS; i++) await processDispatchJob(orderId);
+      for (let i = 1; i < config.DISPATCH_MAX_ATTEMPTS; i++) {
+        await makeRetryDue(orderId);
+        await processDispatchJob(orderId);
+      }
       const order = await db.query('SELECT dispatch_state FROM orders WHERE id = $1', [orderId]);
       expect(order.rows[0].dispatch_state).toBe('ESCALATED');
     } finally {
       await blocker.query('ROLLBACK');
       blocker.release();
     }
+    await makeRetryDue(orderId);
     expect((await processDispatchJob(orderId)).riderId).toBe(rider.id);
   });
 
@@ -231,7 +374,12 @@ describe('G1 Dispatch correctness & race tests', () => {
     const offerId = dispatchRes.offerId!;
 
     // Backdate expires_at while status is still CREATED (simulating delayed queue lag)
+    const viewOrder = () => app.inject({
+      method: 'GET', url: `/api/orders/${orderId}`, headers: { authorization: `Bearer ${rider1.token}` },
+    });
+    expect((await viewOrder()).statusCode).toBe(200);
     await db.query(`UPDATE offers SET expires_at = NOW() - INTERVAL '2 seconds' WHERE id = $1`, [offerId]);
+    expect((await viewOrder()).statusCode).toBe(403);
 
     const lateAccept = await app.inject({
       method: 'POST',
