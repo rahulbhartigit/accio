@@ -42,8 +42,19 @@ npm run lint
 npm run typecheck
 npm run build
 npm test
-CHECK_FLOW=true sh scripts/smoke.sh
-npm run simulator -- --base-url http://127.0.0.1:3000 --orders 200 --riders 100 --duration-sec 60
+sh scripts/smoke.sh
 ```
+
+Run the simulator on an isolated evaluation stack. The simulator creates synthetic actors and orders. Other online riders near the test location can receive offers, including riders from a previous smoke test. Allow 60 seconds of inactivity between runs or use fresh test storage.
+
+```sh
+ENABLE_EVAL_ENDPOINTS=true docker compose up -d --wait api worker
+npm run simulator -- --base-url http://127.0.0.1:3000 --orders 300 --riders 100 --duration-sec 120
+ENABLE_EVAL_ENDPOINTS=false docker compose up -d --wait api
+```
+
+For a full smoke flow, run `CHECK_FLOW=true sh scripts/smoke.sh` while evaluation is enabled. To check simulator results against PostgreSQL, export the target stack's `DATABASE_URL` and append `--verify-db` to the simulator command. The HTTP-only mode works without database credentials.
+
+Each rider polls offers every 1.5 seconds and sends GPS updates every 5 seconds. Delivery spans pickup, halfway and dropoff updates. After order creation ends, the simulator allows up to 75 seconds for pending deliveries. Adjust this with `--drain-sec` for smaller fleets. Check `SIMULATOR_SUMMARY.passed` and the process exit code. Unexpected rate limits, failed requests, unfinished orders, tracking failures and invariant violations fail the run.
 
 See [`docs/`](docs/) for detailed contracts, architecture diagrams, dispatch invariants, and test strategy.

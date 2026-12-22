@@ -22,4 +22,7 @@ Status values: `not started` · `in progress` · `done` · `blocked`. Evidence i
 - Phase 1 complete. Local and Compose configuration use the same Gemini model default. Evaluation endpoints are opt-in. Local credentials and agent directories are excluded from Git and Docker builds.
 - Phase 2 complete. Dispatch expands beyond full riders, bounds contention retries, and decides expiry after lock waits. Tracking recovers missing assignments, caches idle riders, and protects terminal locations and ETAs.
 - Verification passed with 49 tests across 11 files, including the 300-order race. Typecheck, lint, build, Compose probes and a separate end-to-end smoke run with deterministic support passed.
-- Phase 3 pending. Separate simulator GPS pings from offer polling and verify the 120-second workload without unintended rate limits.
+- Phase 3 complete. The simulator sends GPS updates every 5 seconds and polls offers every 1.5 seconds. Failed requests, incomplete deliveries, invalid tracking samples and failed invariant checks produce a nonzero exit.
+- The 300-order local run used 100 riders, capacity 2, a 120-second submission window, normal rate limits and `--verify-db`. All 300 orders were delivered with zero 429s, other errors, double assignments or capacity violations. PostgreSQL confirmed 300 deliveries and zero load mismatches across 73 samples. Final rider load was zero.
+- Client-observed assignment latency was 766 ms p50, 1,488 ms p95, 1,513 ms p99 and 1,520 ms maximum. The sampled SSE stream received three locations and the dropoff ETA fell from 2.9 to 1 minute.
+- Lint, typecheck, build and 59 tests in 13 files passed. A separate run with a deliberately low GPS limit returned exit code 1 and reported `location:429`.

@@ -70,23 +70,21 @@ Integration tests run against **real PostgreSQL 16 + Redis 7** (local Docker Com
 
 ## 3. Simulator Design — G2 (`scripts/simulator.ts`)
 
-CLI flags: `--base-url <url>` `--orders 200` `--riders 100` `--restaurants 5` `--customers 50` `--rider-capacity 2` `--duration-sec 120` `--webhook-secret whsec_aiopen_r2_test`.
+Use an isolated target with `ENABLE_EVAL_ENDPOINTS=true` and rate limiting enabled. The CLI defaults to 200 orders, 100 riders, 5 restaurants, 50 customers, capacity 2, and a 120-second order submission window. Use `--orders 300` for the evaluation workload. The signing key comes from `--webhook-secret`, the exported `PAYMENT_WEBHOOK_SECRET`, or the evaluation default.
 
-1. Calls `POST /api/eval/actors` to spawn actors centered on a city point (e.g. `{ lat: 28.6139, lng: 77.2090 }`).
-2. Starts a 5s loop per rider moving them along a vector toward their pickup/dropoff (or random walk when idle), calling `POST /api/riders/:id/location`.
-3. Every 1.5s, riders poll `GET /api/riders/:id/offers` and accept offers (optionally 10% ignore rate to exercise 30s timeout cascade!).
-4. Schedules `orders` staggered across `duration-sec`:
-   - `POST /api/orders` (unique `Idempotency-Key`)
-   - Signed `POST /api/payments/webhook` (`HMAC-SHA256` with `--webhook-secret`)
-   - `POST /api/orders/:id/status` -> `ACCEPTED` -> `READY`
-   - Once assigned, rider transitions `PICKED_UP` -> moves to customer -> `DELIVERED`.
-5. **Summary metrics printed at end (exit code 1 on ANY invariant violation!):**
-   - Total orders created / paid / assigned / delivered / still searching
-   - Assignment latency (`ready_at -> assigned_at`): **p50, p95, p99, max** (ms)
-   - **Double-assignment count** (must be **`0`**)
-   - **Capacity violation count** (must be **`0`**)
-   - Duplicate/429 error count (must be **`0`** at normal sim pacing)
-   - Sample SSE tracking events received + ETA monotonicity check
+1. Seed synthetic actors near the test coordinates. The simulator skips offers for orders outside the run and flags them in the summary. Allow riders from earlier runs to go offline before starting.
+2. Stagger the first GPS ping and offer poll across riders. Each rider sends GPS updates every 5 seconds and checks offers every 1.5 seconds. A slow request delays its own loop without causing a burst of missed ticks.
+3. Create, pay, accept and mark orders ready over `--duration-sec`. Each rider accepts offers independently of GPS updates and serves accepted trips in order. One trip uses three GPS ticks for pickup, halfway and dropoff. This compresses travel time to exercise live tracking under load.
+4. Track the first order over SSE. Its dropoff is about 1.7 km from the test center. Check for a snapshot, numeric location ETAs within 1–120 minutes, at least two non-increasing customer-leg ETAs with a net decrease, and a delivered status.
+5. Allow up to `--drain-sec 75` after submission for delivery and offer expiry. For low rider counts, increase this allowance to cover queued deliveries.
+6. Optionally export the matching `DATABASE_URL` and use `--verify-db`. Every two seconds a read-only query checks the recorded rider load against pending reservations plus assigned active orders. The final check requires zero remaining load and one matching accepted offer per delivered order.
+
+### Interpreting results
+
+- `assignment_latency_ms` reports client-observed time from sending READY to receiving the successful rider acceptance. Percentiles are null without samples.
+- `unassigned_orders` counts ready orders awaiting assignment. `undelivered_orders` counts created orders that never reached delivery. Compare `requested_orders` with `created_orders` for creation failures.
+- `rate_limited_count` counts HTTP 429s separately from other errors. `failures_by_step` identifies the failing operation, including errors that later recovered.
+- Exit code 0 requires all requested deliveries, a passing tracking sample, no request errors, no foreign offers or invariant violations, and a passing database check if enabled. Database sampling cannot rule out transient violations between snapshots. Run the separate concurrency tests as well.
 
 ## 4. Post-Deploy Smoke Script (`scripts/smoke.sh`)
 
