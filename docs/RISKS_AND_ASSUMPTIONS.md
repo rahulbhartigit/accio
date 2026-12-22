@@ -1,0 +1,42 @@
+# Risks & Assumptions — Tomato Live
+
+## 1. Risk Register
+
+| ID | Risk | Likelihood | Impact | Mitigation | Owner |
+|---|---|---|---|---|---|
+| R1 | **Double assignment under parallel dispatch** (300 orders / 100 riders) | Medium | **Critical (20 pts)** | Strict global lock order `orders -> riders -> offers` + `FOR UPDATE SKIP LOCKED` + partial unique indexes (`uq_offers_one_active_per_order`, `uq_offers_one_accepted_per_order`) + single `assigned_rider_id` + G1 300-order race test | Rahul |
+| R2 | **Late accept succeeds** when delayed timeout job lags | Medium | High (walkthrough) | Accept handler checks Postgres `expires_at <= NOW()` inside tx, commits `EXPIRED`, decrements `active_load`, triggers next dispatch, returns `409 OFFER_EXPIRED` | Rahul |
+| R3 | **Raw-body HMAC verification fails** (Fastify parses JSON before HMAC) | High if careless | High (10 pts) | Dedicated encapsulated Fastify scope on `/api/payments` with `addContentTypeParser('application/json', { parseAs: 'buffer' })`; test with pretty-printed & reordered JSON bytes | Rahul |
+| R4 | **Redis restart / eviction loses BullMQ jobs or GEO data** | Low | High | Set Redis `maxmemory-policy noeviction` + `appendonly yes`; 5s Postgres sweeper recovers overdue offers & un-dispatched `READY` orders; riders repopulate GEO on next 5s ping | Rahul |
+| R5 | **Worker dies mid-dispatch or silently stalls** | Low | High | Separate container with `restart: unless-stopped`; at-least-once BullMQ jobs; sweeper catches orphaned `READY` orders; `/ready` monitored during smoke test | Rahul |
+| R6 | **SSE buffered or killed by proxy/TLS** | Medium | High (15 pts) | Caddy `flush_interval -1` + `read_timeout 0` + gzip disabled on `/track`; response headers `X-Accel-Buffering: no` + `Cache-Control: no-cache, no-transform`; 15s `: ping` heartbeat; tested live in Stage 5 | Rahul |
+| R7 | **AWS `t2.micro`/`t3.micro` 1 GiB RAM OOM** during build or 300-order burst | Medium | High | Add 2 GiB swap file; cap Postgres `shared_buffers=128MB`, Redis `128mb`, Node heaps (`256m`/`192m`); prefer `t3.small` if covered by credits; build Docker image off-box if needed | Rahul |
+| R8 | **Bedrock model access not enabled or Gemini Pro != API key** | High | Medium (10 pts) | Check Bedrock model access on Day 1 + attach EC2 IAM role; keep deterministic tool-grounded fallback (`mode: "fallback"`) ready so M7 passes 100% even if LLM fails or times out (>8s) | Rahul |
+| R9 | **Clock skew between API, worker, and payment sender** | Low | Medium | Use Postgres `NOW()` (single clock!) for all offer expiry checks; allow `WEBHOOK_TOLERANCE_SECONDS=300` (5 min) on payment webhooks | Rahul |
+| R10 | **Rate limiter accidentally throttles automated eval harness / simulator** | Medium | High | Exempt `/api/eval/*`, `/api/payments/webhook`, `/health`, `/ready`, `/docs`; set rider ping limit to `30/min` (2.5x 5s rate) and default limit to `120/min` | Rahul |
+| R11 | **Zod/Fastify version mismatch breaks OpenAPI `/docs`** | Low | Medium | Pin compatible versions in T01 (`fastify@5`, `zod@3.23.x`, `fastify-type-provider-zod@4.x`) and verify `/docs/json` immediately | Rahul |
+| R12 | **Eval test hook deviation** (field name, secret, eval flag) | Low | **Critical** | All hooks copied verbatim in `API_CONTRACT.md` & `REQUIREMENTS_MATRIX.md`; verified by `scripts/smoke.sh` against live URL | Rahul |
+| R13 | **Redis/Postgres inconsistency for `active_load` or `rider:active_orders`** | Low | Medium | Postgres `riders.active_load` is the **sole** authoritative counter (never trust Redis for capacity); `rider:active_orders:{id}` is a read optimization only, refreshed on assign/deliver/cancel (with short TTL 60s fallback to DB) | Rahul |
+
+## 2. Explicit Assumptions (Ambiguities in the Brief)
+
+Numbered assumptions made where the brief is silent or ambiguous. **Review items marked `[CONFIRM]` before Stage 2.**
+
+- **A1 `[CONFIRM]` Pricing / `total` model:** `POST /api/orders` accepts optional `items: [{name, quantity, unit_price}]` and/or `total` (integer minor units, e.g. `45000` for ₹450.00). If both are sent, `total` must equal `sum(quantity * unit_price)`. If only `items` is sent, server computes `total`. If only `total` is sent (convenient for automated test scripts!), server stores it directly without requiring a menu catalog.
+- **A2 `[CONFIRM]` Coordinates on `POST /api/orders`:** `dropoff: { lat, lng }` is optional — defaults to the customer's stored `default_lat/lng`, or if an eval customer has none, a small offset (~1.5 km) from the restaurant's coordinates so ETA always works.
+- **A3 `[CONFIRM]` Restaurant coordinates for eval actors:** `POST /api/eval/actors` places restaurants within ~0.05–0.2 km of `near.{lat,lng}` and riders within ~0.1–0.5 km of `near.{lat,lng}`, immediately inserting riders into Redis `riders:geo` and `riders:last_seen` so dispatch works even if an eval test triggers `READY` before the rider sends its first ping.
+- **A4 Order status vs payment & dispatch sub-states:** Order `status` strictly uses the brief's exact enum `{PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED}`. Payment gating uses `payment_status` (`PENDING -> SUCCEEDED`), and dispatch progress uses `dispatch_state` (`IDLE | SEARCHING | OFFERED | ASSIGNED | ESCALATED`). Payment webhook does **not** auto-accept — the restaurant calls `POST /api/orders/:id/status` with `ACCEPTED` after payment succeeds.
+- **A5 Same-status transition on `POST /api/orders/:id/status`:** Repeating `X -> X` returns `409 INVALID_TRANSITION` (only `POST /api/orders` and offer `accept` retry are idempotent).
+- **A6 What "available rider" means:** Online (`now - last_seen <= 60s`), `active_load < capacity`, within current search radius (`3 -> 6 -> 10 -> 15 km`), and not already offered this order in the current `attempt_round`.
+- **A7 Pending offers count toward rider capacity:** Reserving `active_load` at offer creation guarantees a rider never receives offers they cannot actually accept, and prevents capacity overflow under parallel dispatch.
+- **A8 `GET /api/riders/:id/offers` exact shape:** Returns only `{"offers": [{"offer_id", "order_id"}]}` to match the automated test hook exactly; extra fields are intentionally omitted.
+- **A9 Cancel vs payment refund:** Cancelling a paid order marks `payments.status = 'REFUNDED'` (mock refund flag; no real payment gateway call).
+- **A10 Unknown `order_id` in payment webhook:** Returns `404 NOT_FOUND` without consuming the event ID, so corrected valid retries are not poisoned. Rejected amount mismatches also do not consume the event ID.
+- **A11 SSE authentication:** Supports `Authorization: Bearer <jwt>` (primary) AND `?token=<jwt>` query param solely on `GET /api/orders/:id/track` for browser `EventSource` compatibility. Access is limited to the owning customer and admin per the stricter Stage 2 gate.
+- **A12 `Idempotency-Key` scoping & TTL:** Scoped per `(actor_id, idempotency_key)` with a 24h retention window; replay returns the exact original status code (`201`) and JSON body.
+- **A13 Rider `active_load` during `PICKED_UP`:** Remains reserved until `DELIVERED` (or admin `CANCELLED`).
+- **A14 `[CONFIRM]` AWS Free Tier & Bedrock access:** Assuming Rahul's AWS Free Tier account can launch an EC2 `t3.micro` (or `t3.small`) in `us-east-1` and enable Bedrock `amazon.nova-lite-v1:0` via IAM role. Gemini Pro *consumer* subscription is **not** assumed to include API quota; if Rahul wants Gemini instead of Bedrock, he will supply a Google AI Studio `GEMINI_API_KEY`.
+- **A15 `[CONFIRM]` Minor currency units vs float `total`:** Using integer minor units (`INTEGER`, e.g., `45000` or `100`) — matches `payment.succeeded` webhook `data.amount` identically (`data.amount === order.total`). If an eval test sends `total: 199` and webhook `amount: 199`, integer comparison succeeds cleanly. *(Note: if an eval test could ever send decimal like `19.99`, we'd need `NUMERIC(12,2)` instead of `INTEGER` — worth double-checking or using `NUMERIC` during Stage 2! Let's flag in final summary to confirm.)*
+- **A16 Eval flag env name:** The brief says "Enable it with an env flag on your deployment" without prescribing a name; we chose `ENABLE_EVAL_ENDPOINTS=true`.
+- **A17 Single public repo:** Repo will be created fresh as **public** on GitHub *after* the brief unlocked (per brief rule).
+- **A18 Rate-limit default:** Enabled (`RATE_LIMIT_ENABLED=true`) as our selected bonus (B1), tuned generously so automated tests never hit unintended `429`s.

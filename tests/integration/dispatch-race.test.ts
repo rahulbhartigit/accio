@@ -1,0 +1,311 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { buildApp } from '../../src/app.js';
+import { issueToken } from '../../src/common/auth.js';
+import { config } from '../../src/common/config.js';
+import { db } from '../../src/common/db.js';
+import { redis } from '../../src/common/redis.js';
+import { closeDispatchQueues } from '../../src/modules/dispatch/queues.js';
+import { acceptOffer, expireOffer, processDispatchJob } from '../../src/modules/dispatch/service.js';
+import { startDispatchWorkers, type WorkerHandle } from '../../src/modules/dispatch/worker-runtime.js';
+import { REDIS_KEYS, seedRiderLocation } from '../../src/modules/locations/service.js';
+
+describe('G1 Dispatch correctness & race tests', () => {
+  let app: FastifyInstance;
+  const userIds: string[] = [];
+  const orderIds: string[] = [];
+  const dummyHash = `scrypt$${randomBytes(16).toString('hex')}$${randomBytes(64).toString('hex')}`;
+
+  beforeAll(async () => {
+    app = await buildApp();
+    await app.ready();
+  });
+
+  afterAll(async () => {
+    await closeDispatchQueues();
+    if (orderIds.length > 0) {
+      await db.query('DELETE FROM orders WHERE id = ANY($1::uuid[])', [orderIds]);
+    }
+    if (userIds.length > 0) {
+      await redis.zrem(REDIS_KEYS.ridersGeo, ...userIds);
+      await redis.zrem(REDIS_KEYS.ridersLastSeen, ...userIds);
+      await db.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [userIds]);
+    }
+    await app.close();
+  });
+
+  async function seedActor(role: 'customer' | 'restaurant' | 'rider', lat: number, lng: number, capacity = 2) {
+    const id = randomUUID();
+    userIds.push(id);
+    await db.query(
+      `INSERT INTO users (id, email, password_hash, name, role, default_lat, default_lng)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [id, `g1-${role}-${id}@tomato.local`, dummyHash, `G1 ${role}`, role, lat, lng],
+    );
+    if (role === 'restaurant') {
+      await db.query('INSERT INTO restaurants (id, name, lat, lng) VALUES ($1, $2, $3, $4)', [id, 'G1 Rest', lat, lng]);
+    } else if (role === 'rider') {
+      await db.query('INSERT INTO riders (id, capacity, active_load, is_online) VALUES ($1, $2, 0, TRUE)', [id, capacity]);
+      await seedRiderLocation(id, lat, lng);
+    }
+    const token = await issueToken({ id, role });
+    return { id, token };
+  }
+
+  async function seedReadyOrder(customerId: string, restaurantId: string, lat = 28.6139, lng = 77.2090) {
+    const id = randomUUID();
+    orderIds.push(id);
+    await db.query(
+      `INSERT INTO orders (
+         id, customer_id, restaurant_id, status, payment_status, dispatch_state,
+         total, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, ready_at
+       )
+       VALUES ($1, $2, $3, 'READY', 'SUCCEEDED', 'SEARCHING', 25000, $4, $5, $6, $7, NOW())`,
+      [id, customerId, restaurantId, lat, lng, lat + 0.01, lng + 0.01],
+    );
+    return id;
+  }
+
+  it('creates exactly one offer when 5 workers race on the same order', async () => {
+    const cust = await seedActor('customer', 28.70, 77.20);
+    const rest = await seedActor('restaurant', 28.70, 77.20);
+    const rider = await seedActor('rider', 28.701, 77.20, 2);
+    const orderId = await seedReadyOrder(cust.id, rest.id, 28.70, 77.20);
+
+    await Promise.all(Array.from({ length: 5 }, () => processDispatchJob(orderId)));
+
+    const offers = await db.query<{ id: string; rider_id: string }>(`SELECT id, rider_id FROM offers WHERE order_id = $1 AND status = 'CREATED'`, [orderId]);
+    expect(offers.rowCount).toBe(1);
+    expect(offers.rows[0]?.rider_id).toBe(rider.id);
+
+    const riderRow = await db.query<{ active_load: number }>('SELECT active_load FROM riders WHERE id = $1', [rider.id]);
+    expect(riderRow.rows[0]?.active_load).toBe(1);
+
+    // Exact GET /api/riders/:id/offers test-hook shape: ONLY offer_id and order_id
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/riders/${rider.id}/offers`,
+      headers: { authorization: `Bearer ${rider.token}` },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { offers: Array<Record<string, unknown>> };
+    expect(body.offers).toHaveLength(1);
+    expect(Object.keys(body.offers[0]!).sort()).toEqual(['offer_id', 'order_id']);
+    expect(body.offers[0]).toEqual({ offer_id: offers.rows[0]!.id, order_id: orderId });
+  });
+
+  it('respects capacity=1 when 5 orders race for the same single rider', async () => {
+    const cust = await seedActor('customer', 28.80, 77.20);
+    const rest = await seedActor('restaurant', 28.80, 77.20);
+    const rider = await seedActor('rider', 28.8005, 77.20, 1);
+
+    const oIds = await Promise.all(Array.from({ length: 5 }, () => seedReadyOrder(cust.id, rest.id, 28.80, 77.20)));
+    await Promise.all(oIds.map((oid) => processDispatchJob(oid)));
+
+    const riderRow = await db.query<{ active_load: number }>('SELECT active_load FROM riders WHERE id = $1', [rider.id]);
+    expect(riderRow.rows[0]?.active_load).toBe(1);
+
+    const createdOffers = await db.query(`SELECT id FROM offers WHERE rider_id = $1 AND status = 'CREATED'`, [rider.id]);
+    expect(createdOffers.rowCount).toBe(1);
+  });
+
+  it('handles accept vs expire collision atomically with zero corrupted state', async () => {
+    const cust = await seedActor('customer', 28.90, 77.20);
+    const rest = await seedActor('restaurant', 28.90, 77.20);
+    const rider = await seedActor('rider', 28.9005, 77.20, 1);
+    const orderId = await seedReadyOrder(cust.id, rest.id, 28.90, 77.20);
+
+    const dispatchRes = await processDispatchJob(orderId);
+    expect(dispatchRes.kind).toBe('OFFERED');
+    const offerId = dispatchRes.offerId!;
+
+    await db.query(`UPDATE offers SET expires_at = NOW() + INTERVAL '80 milliseconds' WHERE id = $1`, [offerId]);
+    await new Promise((resolve) => setTimeout(resolve, 90));
+
+    await Promise.allSettled([acceptOffer(rider.id, offerId), expireOffer(offerId)]);
+
+    const offerRow = await db.query<{ status: string }>('SELECT status FROM offers WHERE id = $1', [offerId]);
+    const orderRow = await db.query<{ assigned_rider_id: string | null }>('SELECT assigned_rider_id FROM orders WHERE id = $1', [orderId]);
+    const riderRow = await db.query<{ active_load: number }>('SELECT active_load FROM riders WHERE id = $1', [rider.id]);
+
+    if (offerRow.rows[0]?.status === 'ACCEPTED') {
+      expect(orderRow.rows[0]?.assigned_rider_id).toBe(rider.id);
+      expect(riderRow.rows[0]?.active_load).toBe(1);
+    } else {
+      expect(offerRow.rows[0]?.status).toBe('EXPIRED');
+      expect(orderRow.rows[0]?.assigned_rider_id).toBeNull();
+      expect(riderRow.rows[0]?.active_load).toBe(0);
+    }
+  });
+
+  it('commits expiry, frees load, and returns 409 OFFER_EXPIRED on late accept', async () => {
+    const cust = await seedActor('customer', 29.00, 77.20);
+    const rest = await seedActor('restaurant', 29.00, 77.20);
+    const rider1 = await seedActor('rider', 29.0005, 77.20, 1);
+    const rider2 = await seedActor('rider', 29.003, 77.20, 1);
+    const orderId = await seedReadyOrder(cust.id, rest.id, 29.00, 77.20);
+
+    const dispatchRes = await processDispatchJob(orderId);
+    expect(dispatchRes.riderId).toBe(rider1.id);
+    const offerId = dispatchRes.offerId!;
+
+    // Backdate expires_at while status is still CREATED (simulating delayed queue lag)
+    await db.query(`UPDATE offers SET expires_at = NOW() - INTERVAL '2 seconds' WHERE id = $1`, [offerId]);
+
+    const lateAccept = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${rider1.id}/offers/${offerId}/accept`,
+      headers: { authorization: `Bearer ${rider1.token}` },
+    });
+    expect(lateAccept.statusCode).toBe(409);
+    expect(lateAccept.json().error.code).toBe('OFFER_EXPIRED');
+
+    // Expiry MUST have committed and released rider1's load
+    const offerRow = await db.query<{ status: string }>('SELECT status FROM offers WHERE id = $1', [offerId]);
+    expect(offerRow.rows[0]?.status).toBe('EXPIRED');
+
+    const r1Load = await db.query<{ active_load: number }>('SELECT active_load FROM riders WHERE id = $1', [rider1.id]);
+    expect(r1Load.rows[0]?.active_load).toBe(0);
+
+    // Re-dispatch excludes rider1 and offers rider2
+    const retry = await processDispatchJob(orderId);
+    expect(retry.kind).toBe('OFFERED');
+    expect(retry.riderId).toBe(rider2.id);
+
+    // Duplicate idempotent accept by rider2 returns 200 and keeps active_load=1
+    const acc1 = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${rider2.id}/offers/${retry.offerId}/accept`,
+      headers: { authorization: `Bearer ${rider2.token}` },
+    });
+    const acc2 = await app.inject({
+      method: 'POST',
+      url: `/api/riders/${rider2.id}/offers/${retry.offerId}/accept`,
+      headers: { authorization: `Bearer ${rider2.token}` },
+    });
+    expect(acc1.statusCode).toBe(200);
+    expect(acc2.statusCode).toBe(200);
+    const r2Load = await db.query<{ active_load: number }>('SELECT active_load FROM riders WHERE id = $1', [rider2.id]);
+    expect(r2Load.rows[0]?.active_load).toBe(1);
+  });
+
+  it('cascades offer timeout automatically when rider ignores offer', async () => {
+    const prevTtl = config.OFFER_TTL_SECONDS;
+    (config as { OFFER_TTL_SECONDS: number }).OFFER_TTL_SECONDS = 0.6;
+    const worker: WorkerHandle = startDispatchWorkers({ concurrency: 4, enableSweeper: false });
+
+    try {
+      const cust = await seedActor('customer', 29.10, 77.20);
+      const rest = await seedActor('restaurant', 29.10, 77.20);
+      const rider1 = await seedActor('rider', 29.1005, 77.20, 1);
+      const rider2 = await seedActor('rider', 29.103, 77.20, 1);
+      const orderId = await seedReadyOrder(cust.id, rest.id, 29.10, 77.20);
+
+      const first = await processDispatchJob(orderId);
+      expect(first.riderId).toBe(rider1.id);
+
+      // Wait for timeout worker to expire offer 1 and cascade to rider 2
+      let secondOfferFound = false;
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const res = await db.query<{ rider_id: string }>(`SELECT rider_id FROM offers WHERE order_id = $1 AND status = 'CREATED'`, [orderId]);
+        if (res.rows[0]?.rider_id === rider2.id) {
+          secondOfferFound = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect(secondOfferFound).toBe(true);
+    } finally {
+      (config as { OFFER_TTL_SECONDS: number }).OFFER_TTL_SECONDS = prevTtl;
+      await worker.close();
+    }
+  });
+
+  it('handles 300 concurrent READY orders / 100 riders with 0 double assignments and 0 capacity violations', async () => {
+    const baseLat = 29.50;
+    const baseLng = 77.50;
+    const cust = await seedActor('customer', baseLat, baseLng);
+    const rest = await seedActor('restaurant', baseLat, baseLng);
+
+    // 100 riders (capacity 2 -> 200 total concurrent capacity for 300 orders!)
+    const riderActors = await Promise.all(
+      Array.from({ length: 100 }, (_, i) => {
+        const dLat = ((i % 10) - 5) * 0.001;
+        const dLng = (Math.floor(i / 10) - 5) * 0.001;
+        return seedActor('rider', baseLat + dLat, baseLng + dLng, 2);
+      }),
+    );
+
+    const raceOrderIds = await Promise.all(
+      Array.from({ length: 300 }, () => seedReadyOrder(cust.id, rest.id, baseLat, baseLng)),
+    );
+
+    // Amplify contention with 4 concurrent dispatch invocations across all 300 orders
+    await Promise.all(
+      raceOrderIds.map((oid, idx) =>
+        Promise.all([
+          processDispatchJob(oid),
+          idx % 3 === 0 ? processDispatchJob(oid) : Promise.resolve({ kind: 'DONE' as const }),
+        ]),
+      ),
+    );
+
+    // All riders accept every active offer they received
+    await Promise.all(
+      riderActors.map(async (rider) => {
+        const active = await db.query<{ id: string }>(
+          `SELECT id FROM offers WHERE rider_id = $1 AND status = 'CREATED'`,
+          [rider.id],
+        );
+        await Promise.allSettled(active.rows.map((row) => acceptOffer(rider.id, row.id)));
+      }),
+    );
+
+    const raceRiderIds = riderActors.map((r) => r.id);
+
+    // INVARIANT 1: 0 orders with >1 ACCEPTED offer
+    const doubleAccepted = await db.query(
+      `SELECT order_id FROM offers WHERE order_id = ANY($1::uuid[]) AND status = 'ACCEPTED' GROUP BY order_id HAVING COUNT(*) > 1`,
+      [raceOrderIds],
+    );
+    expect(doubleAccepted.rowCount).toBe(0);
+
+    // INVARIANT 2: 0 orders with >1 CREATED offer
+    const doubleCreated = await db.query(
+      `SELECT order_id FROM offers WHERE order_id = ANY($1::uuid[]) AND status = 'CREATED' GROUP BY order_id HAVING COUNT(*) > 1`,
+      [raceOrderIds],
+    );
+    expect(doubleCreated.rowCount).toBe(0);
+
+    // INVARIANT 3: 0 riders with active_load > capacity or < 0
+    const overCap = await db.query(
+      `SELECT id FROM riders WHERE id = ANY($1::uuid[]) AND (active_load > capacity OR active_load < 0)`,
+      [raceRiderIds],
+    );
+    expect(overCap.rowCount).toBe(0);
+
+    // INVARIANT 4: exact load reconciliation for every rider
+    const reconcile = await db.query<{ id: string; active_load: number; actual_load: string }>(
+      `SELECT r.id, r.active_load,
+              (
+                (SELECT COUNT(*) FROM offers f WHERE f.rider_id = r.id AND f.status = 'CREATED') +
+                (SELECT COUNT(*) FROM orders o WHERE o.assigned_rider_id = r.id AND o.status IN ('READY', 'PICKED_UP'))
+              )::text AS actual_load
+       FROM riders r
+       WHERE r.id = ANY($1::uuid[])`,
+      [raceRiderIds],
+    );
+    for (const row of reconcile.rows) {
+      expect(row.active_load).toBe(Number(row.actual_load));
+    }
+
+    // Sanity: 200 orders assigned (100% of total rider capacity!)
+    const assignedCount = await db.query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM orders WHERE id = ANY($1::uuid[]) AND assigned_rider_id IS NOT NULL`,
+      [raceOrderIds],
+    );
+    expect(Number(assignedCount.rows[0]?.count)).toBe(200);
+  }, 60_000);
+});

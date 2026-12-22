@@ -1,0 +1,72 @@
+import 'dotenv/config';
+import { z } from 'zod';
+
+const boolFromEnv = (defaultValue: boolean) =>
+  z.enum(['true', 'false'])
+    .default(defaultValue ? 'true' : 'false')
+    .transform((value) => value === 'true');
+
+const radiusStepsFromEnv = z.string().default('3,6,10,15').transform((value, ctx) => {
+  const steps = value
+    .split(',')
+    .map((part) => Number(part.trim()))
+    .filter((num) => Number.isFinite(num) && num > 0);
+  if (steps.length === 0) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'DISPATCH_RADIUS_STEPS_KM must contain positive numbers' });
+    return z.NEVER;
+  }
+  return steps;
+});
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  HOST: z.string().default('0.0.0.0'),
+  PORT: z.coerce.number().int().min(1).max(65_535).default(3000),
+  LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+  DATABASE_URL: z.string().url().default('postgresql://tomato:tomato@localhost:5433/tomato'),
+  REDIS_URL: z.string().url().default('redis://localhost:6381'),
+  JWT_SECRET: z.string().min(32).default('dev-only-change-this-secret-before-deploy-please'),
+  JWT_EXPIRES_IN: z.string().default('24h'),
+  PAYMENT_WEBHOOK_SECRET: z.string().min(1).default('whsec_aiopen_r2_test'),
+  WEBHOOK_TOLERANCE_SECONDS: z.coerce.number().int().positive().default(300),
+  ENABLE_EVAL_ENDPOINTS: boolFromEnv(false),
+  RUN_WORKER_IN_PROCESS: boolFromEnv(false),
+  OFFER_TTL_SECONDS: z.coerce.number().positive().default(30),
+  DISPATCH_INITIAL_RADIUS_KM: z.coerce.number().positive().default(3),
+  DISPATCH_RADIUS_STEPS_KM: radiusStepsFromEnv,
+  DISPATCH_MAX_ATTEMPTS: z.coerce.number().int().positive().default(8),
+  DISPATCH_RETRY_BASE_MS: z.coerce.number().int().positive().default(2_000),
+  DISPATCH_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(8),
+  RIDER_OFFLINE_THRESHOLD_SECONDS: z.coerce.number().int().positive().default(60),
+  RIDER_AVG_SPEED_KMH: z.coerce.number().positive().default(25),
+  RIDER_DEFAULT_CAPACITY: z.coerce.number().int().min(1).max(10).default(2),
+  RESTAURANT_PREP_ETA_MIN: z.coerce.number().int().nonnegative().default(10),
+  SWEEPER_INTERVAL_MS: z.coerce.number().int().min(200).default(5_000),
+  LOCATION_HISTORY_SAMPLE_SECONDS: z.coerce.number().int().positive().default(30),
+  SSE_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().min(500).default(15_000),
+  SSE_MAX_CONNECTIONS_PER_USER: z.coerce.number().int().min(1).default(10),
+  SSE_MAX_CONNECTIONS_GLOBAL: z.coerce.number().int().min(1).default(5_000),
+  LLM_PROVIDER: z.enum(['bedrock', 'gemini', 'none']).default('none'),
+  BEDROCK_REGION: z.string().default('us-east-1'),
+  BEDROCK_MODEL_ID: z.string().default('amazon.nova-lite-v1:0'),
+  GEMINI_API_KEY: z.string().optional(),
+  GEMINI_MODEL: z.string().default('gemini-3.5-flash-lite'),
+  LLM_TIMEOUT_MS: z.coerce.number().int().min(500).default(8_000),
+  RATE_LIMIT_ENABLED: boolFromEnv(true),
+  RATE_LIMIT_DEFAULT_PER_MIN: z.coerce.number().int().min(1).default(120),
+  RATE_LIMIT_LOCATION_PER_MIN: z.coerce.number().int().min(1).default(30),
+  RATE_LIMIT_SUPPORT_PER_MIN: z.coerce.number().int().min(1).default(20),
+  CORS_ORIGIN: z.string().default('*'),
+});
+
+const result = envSchema.safeParse(process.env);
+if (!result.success) {
+  throw new Error(`Invalid environment configuration: ${result.error.message}`);
+}
+
+if (result.data.NODE_ENV === 'production' && result.data.JWT_SECRET === 'dev-only-change-this-secret-before-deploy-please') {
+  throw new Error('JWT_SECRET must be overridden in production');
+}
+
+export const config = result.data;
+export type AppConfig = typeof config;

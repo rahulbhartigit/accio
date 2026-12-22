@@ -1,0 +1,70 @@
+import type { FastifyInstance } from 'fastify';
+import { type ZodTypeProvider } from 'fastify-type-provider-zod';
+import { z } from 'zod';
+import { authenticate } from '../../common/auth.js';
+import { config } from '../../common/config.js';
+import { AppError } from '../../common/errors.js';
+import { recordRiderLocation } from './service.js';
+
+const paramsSchema = z.object({
+  id: z.string().uuid(),
+});
+
+const locationBodySchema = z.object({
+  lat: z.number().finite().min(-90).max(90),
+  lng: z.number().finite().min(-180).max(180),
+  heading: z.number().finite().min(0).max(360).optional(),
+  speed_kmh: z.number().finite().min(0).max(200).optional(),
+  timestamp: z.union([z.string(), z.number().finite()]).optional(),
+});
+
+const locationResponseSchema = z.object({
+  rider_id: z.string().uuid(),
+  status: z.literal('OK'),
+  online: z.literal(true),
+  active_orders_updated: z.number().int().nonnegative(),
+});
+
+function parseTimestampMs(raw: string | number | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw === 'number') {
+    return raw < 1e12 ? raw * 1_000 : raw;
+  }
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+export function registerLocationRoutes(app: FastifyInstance): void {
+  const typed = app.withTypeProvider<ZodTypeProvider>();
+
+  typed.post('/api/riders/:id/location', {
+    preHandler: [authenticate],
+    config: {
+      rateLimit: {
+        max: config.RATE_LIMIT_LOCATION_PER_MIN,
+        timeWindow: '1 minute',
+      },
+    },
+    schema: {
+      tags: ['locations'],
+      summary: 'Ingest a rider GPS ping into Redis GEO and fan out live SSE updates',
+      params: paramsSchema,
+      body: locationBodySchema,
+      response: { 200: locationResponseSchema },
+    },
+  }, async (request) => {
+    const user = request.user!;
+    const riderId = request.params.id;
+    if (user.role !== 'admin' && !(user.role === 'rider' && user.sub === riderId)) {
+      throw new AppError(403, 'FORBIDDEN', 'You can only update your own rider location');
+    }
+
+    return recordRiderLocation(riderId, {
+      lat: request.body.lat,
+      lng: request.body.lng,
+      heading: request.body.heading,
+      speed_kmh: request.body.speed_kmh,
+      timestampMs: parseTimestampMs(request.body.timestamp),
+    });
+  });
+}
