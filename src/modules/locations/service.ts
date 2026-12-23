@@ -1,3 +1,5 @@
+import { appendSample } from './history.js';
+export { flushLocationHistory } from './history.js';
 import { config } from '../../common/config.js';
 import { db } from '../../common/db.js';
 import { redis } from '../../common/redis.js';
@@ -54,6 +56,7 @@ interface HistorySample {
 }
 
 interface ActiveOrderRow {
+  assigned_at: Date | null;
   id: string;
   status: OrderStatus;
   pickup_lat: number;
@@ -92,7 +95,7 @@ async function loadActiveOrders(riderId: string): Promise<ActiveOrderRow[]> {
   // Use the assigned-rider index so a partially rebuilt set cannot hide a
   // second assignment. Active pings need the current phase and ETA anyway.
   const { rows } = await db.query<ActiveOrderRow>(
-    `SELECT id, status, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, eta_minutes, assigned_rider_id
+    `SELECT id, assigned_at, status, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, eta_minutes, assigned_rider_id
      FROM orders WHERE assigned_rider_id = $1 AND status IN ('READY', 'PICKED_UP')`,
     [riderId],
   );
@@ -268,6 +271,7 @@ export async function recordRiderLocation(
     }
 
     await publishTrackingEvent(order.id, 'location', {
+      assigned_at: order.assigned_at?.toISOString() ?? null,
       order_id: order.id,
       rider_id: riderId,
       lat: input.lat,
@@ -291,11 +295,7 @@ export async function recordRiderLocation(
       lng: input.lng,
       recorded_at: new Date(nowMs).toISOString(),
     };
-    await redis
-      .pipeline()
-      .hset(posKey, 'flushed_at_ms', String(nowMs))
-      .rpush(REDIS_KEYS.historyQueue, JSON.stringify(sample))
-      .exec();
+    await appendSample(posKey, nowMs, sample);
   }
 
   return {
@@ -304,50 +304,6 @@ export async function recordRiderLocation(
     online: true,
     active_orders_updated: updatedCount,
   };
-}
-
-export async function flushLocationHistory(maxBatch = 500): Promise<number> {
-  const items: HistorySample[] = [];
-  for (let i = 0; i < maxBatch; i += 1) {
-    const raw = await redis.lpop(REDIS_KEYS.historyQueue);
-    if (!raw) break;
-    try {
-      items.push(JSON.parse(raw) as HistorySample);
-    } catch {
-      // Skip malformed entry
-    }
-  }
-  if (items.length === 0) return 0;
-
-  const values: unknown[] = [];
-  const placeholders: string[] = [];
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i]!;
-    const base = i * 5;
-    placeholders.push(`($${base + 1}::uuid, $${base + 2}::uuid, $${base + 3}::double precision, $${base + 4}::double precision, $${base + 5}::timestamptz)`);
-    values.push(item.rider_id, item.order_id, item.lat, item.lng, item.recorded_at);
-  }
-
-  await db.query(
-    `INSERT INTO rider_location_history (rider_id, order_id, lat, lng, recorded_at) VALUES ${placeholders.join(', ')}`,
-    values,
-  );
-
-  // Deduplicate latest sample per rider for riders table snapshot update
-  const latestByRider = new Map<string, HistorySample>();
-  for (const item of items) {
-    latestByRider.set(item.rider_id, item);
-  }
-  for (const sample of latestByRider.values()) {
-    await db.query(
-      `UPDATE riders
-       SET last_lat = $2, last_lng = $3, last_seen_at = $4::timestamptz, is_online = TRUE
-       WHERE id = $1`,
-      [sample.rider_id, sample.lat, sample.lng, sample.recorded_at],
-    );
-  }
-
-  return items.length;
 }
 
 export async function cleanupOfflineRiders(nowMs = Date.now()): Promise<{ markedOffline: number; pruned: number }> {

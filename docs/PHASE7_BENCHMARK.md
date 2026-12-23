@@ -2,7 +2,7 @@
 
 ## Reproduction
 
-Run `npm run benchmark:phase7` from the Git checkout with Node 22, installed dependencies, Docker Compose, curl, tar and Git history containing `c20f665`. Allow about five minutes. The runner compiles the archived Phase 6 API and worker and compares them with the current build. It uses the same simulator, disposable database schema, 100 riders with two slots each, five restaurants, 50 customers and 300 orders spread across 120 seconds. It bypasses the application .env. Local ports are 33456, 33457, 55434 and 56381.
+Run `npm run benchmark:phase7` from the Git checkout with Node 22, installed dependencies, Docker Compose, curl, tar and Git history containing `c20f665`. Allow about five minutes. The runner compiles the archived Phase 6 API and worker and compares them with the current build. It uses the same simulator, disposable database schema, 100 riders with two slots each, five restaurants, 50 customers and 300 orders spread across 120 seconds. It bypasses the application .env. Local ports are 23456, 33457, 55434 and 56381.
 
 Phase 6 uses weighted greedy dispatch with global Redis GEO. Phase 7 enables H3 and the [local synthetic OSRM Table fixture](../scripts/road-fixture.mjs). The fixture models a grid at 25 km/h with a single bridge across a north-south barrier. No real map data or external API is involved. Seed 42 controls idle GPS jitter. Scheduling, IDs and trips can vary. The two runs share a development machine with other work, including regression tests.
 

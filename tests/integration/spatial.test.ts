@@ -76,3 +76,14 @@ it('preserves coverage during mixed-index rollout and city changes', async () =>
   expect(await redis.zscore(old, b)).toBeNull();
   expect((await search()).map(r => r.riderId)).toEqual([a,b]);
 });
+
+it('rebuilds location state from the next ping after losing the Redis indexes and session', async () => {
+  const id = newId();
+  await storeFix(id, {lat,lng,sequence:5},now);
+  await pruneSpatial([id],now);
+  await redis.del(REDIS_KEYS.riderPos(id), REDIS_KEYS.onlineSince(id));
+  expect(await findNearestOnlineRiders(lat,lng,1,null,now)).toHaveLength(0);
+  await storeFix(id,{lat,lng,sequence:1},now+1);
+  expect(await redis.zscore(cellKey(lat,lng),id)).not.toBeNull();
+  expect((await findNearestOnlineRiders(lat,lng,1,null,now+1))[0]?.riderId).toBe(id);
+});

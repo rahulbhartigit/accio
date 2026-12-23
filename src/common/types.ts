@@ -30,6 +30,7 @@ export const OFFER_STATUSES = [
   'ACCEPTED',
   'EXPIRED',
   'DECLINED',
+  'REASSIGNED',
   'CANCELLED',
 ] as const;
 export type OfferStatus = (typeof OFFER_STATUSES)[number];

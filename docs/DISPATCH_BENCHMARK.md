@@ -2,7 +2,7 @@
 
 See [Phase 7 versus Phase 6](PHASE7_BENCHMARK.md) for the subsequent comparison.
 
-Run `npm run benchmark:dispatch` from the repository root with dependencies installed, Docker Compose, curl and ports 33456, 55434 and 56381 available. Allow about five minutes. The runner builds once, starts the API and worker, exercises the original distance policy and then repeats for [weighted allocation](DISPATCH_ROADMAP.md). Both policies use the same build and record decisions. Each gets a fresh disposable PostgreSQL 16 and Redis 7 stack. The script bypasses the application .env and removes its own containers after each run.
+Run `npm run benchmark:dispatch` from the repository root with dependencies installed, Docker Compose, curl and ports 23456, 55434 and 56381 available. Allow about five minutes. The runner builds once, starts the API and worker, exercises the original distance policy and then repeats for [weighted allocation](DISPATCH_ROADMAP.md). Both policies use the same build and record decisions. Each gets a fresh disposable PostgreSQL 16 and Redis 7 stack. The script bypasses the application .env and removes its own containers after each run.
 
 ## Workload and interpretation
 

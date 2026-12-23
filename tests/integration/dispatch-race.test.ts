@@ -1,3 +1,9 @@
+import type { PoolClient } from 'pg';
+import { withTransaction } from '../../src/common/db.js';
+import { checkAssignment } from '../../src/modules/dispatch/recovery.js';
+import { getOrderById, transitionOrderStatus } from '../../src/modules/orders/service.js';
+import { flushOutbox, stageEvent } from '../../src/modules/tracking/outbox.js';
+import { replayTrackingEvents } from '../../src/modules/tracking/publisher.js';
 import { pruneSpatial } from '../../src/modules/locations/spatial.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
@@ -682,4 +688,112 @@ describe('G1 Dispatch correctness & race tests', () => {
     );
     expect(Number(assignedCount.rows[0]?.count)).toBe(200);
   }, 60_000);
+
+  async function dropout(lat: number) {
+    const cust = await seedActor('customer', lat, 77);
+    const rest = await seedActor('restaurant', lat, 77);
+    const rider = await seedActor('rider', lat, 77);
+    const id = await seedReadyOrder(cust.id,rest.id,lat,77);
+    const offer = await processDispatchJob(id);
+    await acceptOffer(rider.id,offer.offerId!);
+    await redis.zadd(REDIS_KEYS.ridersLastSeen,Date.now()-90_000,rider.id);
+    expect(await checkAssignment(id)).toBeUndefined();
+    expect((await db.query('SELECT offline_since FROM orders WHERE id=$1',[id])).rows[0].offline_since).toBeInstanceOf(Date);
+    await db.query("UPDATE orders SET offline_since=now()-interval '2 minutes' WHERE id=$1",[id]);
+    return { id, rider, cust, offerId: offer.offerId! };
+  }
+
+  it('resets an observed dropout when a fresh heartbeat arrives during grace', async () => {
+    const {id,rider} = await dropout(50);
+    await seedRiderLocation(rider.id,50,77);
+    await checkAssignment(id);
+    expect((await db.query('SELECT offline_since,assigned_rider_id FROM orders WHERE id=$1',[id])).rows[0])
+      .toEqual({offline_since:null,assigned_rider_id:rider.id});
+  });
+
+  it('retires one acceptance under competing watchdogs, revokes access and accepts one replacement', async () => {
+    const {id,rider,offerId} = await dropout(51);
+    const replacement = await seedActor('rider',51.001,77);
+    const actions = await Promise.all(Array.from({length:5}, () => checkAssignment(id)));
+    expect(actions.filter(Boolean)).toEqual(['REASSIGNED']);
+    expect(await redis.sismember(REDIS_KEYS.riderActiveOrders(rider.id),id)).toBe(0);
+    expect((await db.query('SELECT active_load FROM riders WHERE id=$1',[rider.id])).rows[0].active_load).toBe(0);
+    await expect(acceptOffer(rider.id,offerId)).rejects.toMatchObject({code:'OFFER_NOT_ACTIVE'});
+    await expect(getOrderById(id,rider.id,'rider')).rejects.toMatchObject({code:'FORBIDDEN'});
+    await expect(transitionOrderStatus(id,'PICKED_UP',rider.id,'rider')).rejects.toMatchObject({code:'FORBIDDEN'});
+    const next = await processDispatchJob(id);
+    expect(next.riderId).toBe(replacement.id);
+    await acceptOffer(replacement.id,next.offerId!);
+    expect((await db.query('SELECT status FROM offers WHERE order_id=$1 ORDER BY status',[id])).rows)
+      .toEqual([{status:'ACCEPTED'},{status:'REASSIGNED'}]);
+  });
+
+  it('preserves custody after pickup, alerts admin and customer once, resolves on delivery', async () => {
+    const {id,rider,cust} = await dropout(52);
+    await transitionOrderStatus(id,'PICKED_UP',rider.id,'rider');
+    expect(await Promise.all([checkAssignment(id),checkAssignment(id)])).toContain('ALERTED');
+    const alerts = (token: string) => app.inject({
+      method:'GET',url:'/api/admin/delivery-alerts',headers:{authorization:'Bearer '+token},
+    });
+    expect((await alerts(cust.token)).statusCode).toBe(403);
+    const admin = await issueToken({id:randomUUID(),role:'admin'});
+    expect((await alerts(admin)).json().alerts).toEqual([expect.objectContaining({order_id:id,rider_id:rider.id})]);
+    const events = await replayTrackingEvents(id,'0-0');
+    expect(events.filter(e => e.data.support_alert)).toHaveLength(1);
+    expect((await db.query('SELECT active_load FROM riders WHERE id=$1',[rider.id])).rows[0].active_load).toBe(1);
+    await transitionOrderStatus(id,'DELIVERED',rider.id,'rider');
+    expect((await alerts(admin)).json().alerts).toEqual([]);
+  });
+
+  it('serializes pickup against dropout without losing custody or releasing a second slot', async () => {
+    const {id,rider} = await dropout(53);
+    const [pickup, watchdog] = await Promise.allSettled([
+      transitionOrderStatus(id,'PICKED_UP',rider.id,'rider'), checkAssignment(id),
+    ]);
+    expect(watchdog.status).toBe('fulfilled');
+    const state = (await db.query(`SELECT o.status, o.assigned_rider_id, r.active_load FROM orders o
+      CROSS JOIN riders r WHERE o.id=$1 AND r.id=$2`,[id,rider.id])).rows[0];
+    if (pickup.status === 'fulfilled') {
+      expect(state).toEqual({status:'PICKED_UP',assigned_rider_id:rider.id,active_load:1});
+      expect(watchdog).toMatchObject({value:'ALERTED'});
+    } else {
+      expect(pickup.reason).toMatchObject({code:'FORBIDDEN'});
+      expect(state).toEqual({status:'READY',assigned_rider_id:null,active_load:0});
+    }
+  });
+
+  it('rolls back staged events and recovers crashes before publish and after publish before acknowledgment', async () => {
+    const cust = await seedActor('customer',54,77);
+    const rest = await seedActor('restaurant',54,77);
+    const id = await seedReadyOrder(cust.id,rest.id,54,77);
+    const stage = async (tx: PoolClient) => {
+      await tx.query('UPDATE orders SET version=version+1 WHERE id=$1',[id]);
+      await stageEvent(tx,id,'status',{status:'READY',dispatch_state:'SEARCHING'});
+    };
+    await expect(withTransaction(async tx => {
+      await stage(tx);
+      throw new Error('rollback');
+    })).rejects.toThrow('rollback');
+    expect(await flushOutbox(id)).toBe(0);
+    await withTransaction(stage);
+    await withTransaction(stage);
+    const error = vi.spyOn(console,'error').mockImplementation(() => undefined);
+    try {
+      vi.spyOn(redis,'eval').mockRejectedValueOnce(new Error('offline'));
+      expect(await flushOutbox(id)).toBe(0);
+      expect(error).toHaveBeenCalledOnce();
+      expect(await replayTrackingEvents(id,'0-0')).toHaveLength(0);
+    } finally {
+      vi.restoreAllMocks();
+    }
+    const retry = () => db.query('UPDATE order_outbox SET due_at=now(),published_at=NULL WHERE order_id=$1',[id]);
+    await retry();
+    await Promise.all([flushOutbox(id),flushOutbox(id)]);
+    const events = await replayTrackingEvents(id,'0-0');
+    expect(events.map(e => e.data.version)).toEqual([2,3]);
+    await retry();
+    await flushOutbox(id);
+    expect(await replayTrackingEvents(id,'0-0')).toEqual(events);
+    expect(await getDispatchQueue().getJob('dispatch-'+id)).toBeDefined();
+  });
 });

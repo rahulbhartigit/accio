@@ -1,6 +1,6 @@
 # Build Roadmap — Tomato Live (5-Day Time-Box)
 
-For the follow-up work, see the [Phase 6–10 dispatch plan](DISPATCH_ROADMAP.md), [strategy benchmark](DISPATCH_BENCHMARK.md) and [Phase 7 comparison](PHASE7_BENCHMARK.md).
+For the follow-up work, see the [Phase 6–10 dispatch plan](DISPATCH_ROADMAP.md), [strategy benchmark](DISPATCH_BENCHMARK.md), [Phase 7 comparison](PHASE7_BENCHMARK.md) and [Phase 8 recovery results](PHASE8_BENCHMARK.md).
 
 Deadline: **5 days**. Realistic solo-dev budget: **~24 focused hours** (~4.5–5 hrs/day), with buffer on Day 5 for live testing and walkthrough prep.
 

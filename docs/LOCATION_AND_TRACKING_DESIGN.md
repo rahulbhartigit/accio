@@ -2,24 +2,14 @@
 
 ## 1. Location Ingestion Path (`POST /api/riders/:id/location`)
 
-1. **Auth & validation:**
-   - JWT required; caller must be `role === 'rider'` with `jwt.sub === :id` (or `admin`).
-   - Zod checks: `lat` in `[-90, 90]`, `lng` in `[-180, 180]`, optional `heading` `[0, 360]`, optional `speed_kmh` `>= 0`.
-2. **Single Redis pipeline (ZERO synchronous Postgres writes on the hot path!):**
-   ```text
-   MULTI / PIPELINE:
-     GEOADD riders:geo <lng> <lat> <riderId>
-     ZADD   riders:last_seen <nowMs> <riderId>
-     HSET   rider:pos:<riderId> lat <lat> lng <lng> speed_kmh <s> heading <h> ts_ms <nowMs>
-     EXPIRE rider:pos:<riderId> 300
-   ```
-   *(Note: Redis `GEOADD` takes `longitude latitude`, NOT `lat lng` — classic bug prevented!)*
+1. Authenticate the rider or admin and validate the [GPS fields](API_CONTRACT.md).
+2. Validate movement and update GEO, heartbeat, position and H3 membership atomically as described in [Phase 7](DISPATCH_ROADMAP.md#phase-7--geospatial-intelligence).
 3. **Active order fan-out:**
    - Cache active order IDs for 60 seconds. On a missing key or an active rider ping, read all assigned `READY` and `PICKED_UP` orders using the PostgreSQL rider index. Repair missing or stale IDs and cache an idle result for 15 seconds. Assignment removes the idle marker atomically.
    - A sampled ETA write must still match the rider and order phase. Delivery sets ETA to zero and cancellation clears it. Tracking snapshots and support stop reading rider positions for terminal orders. SSE suppresses location events on terminal reconnect and after the terminal status event.
    - For each active order: recompute ETA, update cached ETA (and persist to `orders.eta_minutes` if changed by >= 0.3 min or every 15s), append to Redis Stream `track:stream:{orderId}` (`XADD ... MAXLEN ~ 100`, `EXPIRE 7200`), and `PUBLISH track:order:{orderId}` the `location` event.
 4. **Sampled history persistence (Postgres):**
-   - If `nowMs - last_flushed_ms >= LOCATION_HISTORY_SAMPLE_SECONDS * 1000` (30s): push sample onto an in-memory/Redis list buffer `loc:history:queue`, which the worker batch-inserts into `rider_location_history` (and updates `riders.last_lat/last_lng/last_seen_at/is_online=true`) every 5s via a single bulk `INSERT`.
+   - Every 30 seconds by default append a UUID-tagged sample to `loc:history:stream`. The worker acknowledges after SQL commit. See [Phase 8](DISPATCH_ROADMAP.md#phase-8--reliability-and-recovery).
    - Pruning: worker deletes `rider_location_history` rows older than 48h periodically.
 
 ## 2. Back-of-Envelope Scale Calculation (Walkthrough Q3: "How do location writes scale?")
@@ -49,7 +39,7 @@ Assumptions: every active rider pings once every **5 seconds** (`0.2 req/s` per 
 1. **Dispatch query time (authoritative):** any rider with `nowMs - lastSeenMs > 60_000` (or missing from `riders:last_seen`) is immediately excluded from candidate selection — even if the sweeper hasn't run yet.
 2. **Worker sweeper (every 5s):** finds riders silent >60s, marks `riders.is_online = FALSE` in Postgres, and removes riders silent >1h from `riders:geo` + `riders:last_seen` to keep memory bounded.
 3. **Offline rider with pending `CREATED` offer:** offer naturally expires at 30s (`OFFER_TTL_SECONDS`) and cascades to the next nearest online rider! We do **not** prematurely cancel an offer on a brief 10–20s mobile tunnel blip.
-4. **Offline rider with already-`ACCEPTED` / `PICKED_UP` order:** do **not** auto-unassign (they may physically have the food or poor cell signal!). Instead, flag delay signal `RIDER_SLOW` / offline alert in ops metrics and AI support (`get_rider_location_and_eta` reports `rider_online: false` + last known timestamp honestly).
+4. The watchdog grants a separate reconnect window, then reassigns before pickup or opens a support alert after pickup.
 
 ## 4. Realtime Fan-Out (SSE)
 
@@ -57,21 +47,13 @@ Assumptions: every active rider pings once every **5 seconds** (`0.2 req/s` per 
   - When the first client subscribes to `orderId`, hub runs `SUBSCRIBE track:order:{orderId}`.
   - When the last client disconnects (`req.raw.on('close')`), hub runs `UNSUBSCRIBE track:order:{orderId}` and cleans up the map entry (zero memory/channel leaks!).
   - Supports horizontal scaling to N API instances automatically via Redis Pub/Sub.
-- **Event publishing (`tracking/publisher.ts`):**
-  ```ts
-  // Atomic stream append (for Last-Event-ID resume) + pub/sub broadcast
-  const id = await redis.xadd(`track:stream:${orderId}`, 'MAXLEN', '~', '100', '*',
-    'event', eventName, 'data', JSON.stringify(payload));
-  await redis.expire(`track:stream:${orderId}`, 7200);
-  await redis.publish(`track:order:${orderId}`, JSON.stringify({ id, event: eventName, data: payload }));
-  ```
+- The outbox relay appends and publishes versioned order, payment and offer events atomically. GPS updates use the low-latency publisher. Each SSE connection verifies current assignment before sending GPS.
 - **Connection limits & proxy hygiene:**
   - Response headers: `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache, no-transform`, `Connection: keep-alive`, `X-Accel-Buffering: no`.
   - Heartbeat comment `: ping\n\n` every **15 seconds** keeps ALB/Caddy/NAT connections alive.
   - Cap concurrent SSE sockets per user (e.g., 10) and globally per API node (e.g., 5,000) to protect RAM on `t3.micro`.
 - **Reconnect / Resume (`Last-Event-ID`):**
-  - If client sends `Last-Event-ID: <streamId>`: replay `XRANGE track:stream:{orderId} (<streamId> +`, track last sent ID, ignore Pub/Sub messages with ID `<=` last replayed ID.
-  - If stream expired or no `Last-Event-ID`: send fresh `event: snapshot` constructed from Postgres `orders` + Redis `rider:pos:{riderId}`.
+  - Buffer live events before reading history. Replay only if the exact cursor exists. Otherwise send a current snapshot and resume live delivery.
 
 ## 5. ETA Algorithm
 

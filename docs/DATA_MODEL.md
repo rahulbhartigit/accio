@@ -20,7 +20,7 @@ CREATE TYPE dispatch_state AS ENUM (
 );
 
 CREATE TYPE offer_status AS ENUM (
-  'CREATED', 'ACCEPTED', 'EXPIRED', 'DECLINED', 'CANCELLED'
+  'CREATED', 'ACCEPTED', 'EXPIRED', 'DECLINED', 'CANCELLED', 'REASSIGNED'
 );
 
 CREATE TYPE delay_reason AS ENUM (
@@ -142,6 +142,13 @@ Immutable audit trail feeding AI support timelines (`get_order_timeline`) and de
 
 Index: `idx_order_history_order ON order_status_history (order_id, created_at ASC)`
 
+### Recovery records (migration 005)
+
+- `orders.offline_since` starts the observed dropout window. `watchdog_checked_at` rotates active assignments through the worker.
+- `order_outbox` records order, version, kind, payload, attempts, due time and publication time. Unique on order, version and kind. Pending rows are indexed by deadline and order.
+- `delivery_alerts` stores one incident per order, rider, opening time and optional resolution time.
+- `rider_location_history.sample_id` is a unique UUID. Existing rows can have null IDs.
+
 ### `offers`
 
 Migration 004 adds nullable `allocation_decision JSONB` for the [dispatch strategy and ranking details](DISPATCH_ROADMAP.md). Historical offers can have no decision.
@@ -262,7 +269,8 @@ Index: `idx_delay_class_order ON delay_classifications (order_id, created_at DES
 | `riders:last_seen` | `ZSET` | Member: `rider_id`, score: Unix ms of last ping | None (pruned when > 1h stale) | 100 – 50k |
 | `rider:pos:{riderId}` | `HASH` | `lat`, `lng`, `speed_kmh`, `heading`, `ts_ms`, `fix_ms`, `sequence`, `accuracy_m`, `flushed_at_ms` | Greater of 300s and offline threshold | 100 – 50k |
 | `rider:active_orders:{riderId}` | `SET` | Assigned order IDs or an idle marker | Active `60s`, idle `15s` | Recently pinging riders |
-| `loc:history:queue` | `LIST` | JSON location samples queued for worker batch insert into `rider_location_history` | None (drained every 5s) | 0 – 1k |
+| `loc:history:stream` | STREAM | Sample UUID and JSON | Delete after SQL commit | Pending samples |
+| `track:published:{orderId}` | HASH | Last version and event ID | 7200s | Recently updated orders |
 | `track:order:{orderId}` | `Pub/Sub channel` | JSON SSE event envelope (`id`, `event`, `data`) | Ephemeral | 1 per active SSE viewer |
 | `track:stream:{orderId}` | `STREAM` | Fields: `event`, `data` (monotonic stream ID for `Last-Event-ID`) | `7200s` (`MAXLEN ~ 100`) | Active orders (hundreds–thousands) |
 | `bull:dispatch-order:*` | BullMQ internal | Initial `dispatch-<orderId>`, retry and sweep `dispatch-<orderId>-att-v<version>` | Removed on completion or final failure | Tens–thousands |

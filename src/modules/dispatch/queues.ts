@@ -73,7 +73,7 @@ export async function enqueueDispatchOrder(
     // BullMQ throws or deduplicates if jobId already exists; ignore duplicate safely
     const msg = error instanceof Error ? error.message : String(error);
     if (!msg.toLowerCase().includes('already exists')) {
-      console.error('Failed to enqueue dispatch-order job', { orderId, reason, error });
+      throw error;
     }
   }
 }
@@ -84,18 +84,9 @@ export async function enqueueOfferTimeout(
   delayMs: number,
 ): Promise<void> {
   const queue = getOfferTimeoutQueue();
-  try {
-    await queue.add(
-      'expire',
-      { offerId, orderId },
-      {
-        jobId: `timeout-${offerId}`,
-        delay: Math.max(0, Math.round(delayMs)),
-      },
-    );
-  } catch (error) {
-    console.error('Failed to enqueue offer-timeout job', { offerId, orderId, error });
-  }
+  await queue.add('expire', { offerId, orderId }, {
+    jobId: `timeout-${offerId}`, delay: Math.max(0, Math.round(delayMs)),
+  });
 }
 
 export async function cancelOfferTimeoutBestEffort(offerId: string): Promise<void> {

@@ -1,3 +1,4 @@
+import { db } from '../../common/db.js';
 import type { FastifyInstance } from 'fastify';
 import { type ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
@@ -37,6 +38,21 @@ const declineResponseSchema = z.object({
 
 export function registerDispatchRoutes(app: FastifyInstance): void {
   const typed = app.withTypeProvider<ZodTypeProvider>();
+
+  typed.get('/api/admin/delivery-alerts', {
+    preHandler: [authenticate, requireRoles('admin')],
+    schema: {
+      tags: ['dispatch'],
+      summary: 'List open rider dropouts after pickup',
+      response: { 200: z.object({ alerts: z.array(z.object({
+        order_id: z.string().uuid(), rider_id: z.string().uuid(), opened_at: z.string(),
+      })) }) },
+    },
+  }, async () => {
+    const result = await db.query(`SELECT order_id,rider_id,opened_at FROM delivery_alerts
+      WHERE resolved_at IS NULL ORDER BY opened_at`);
+    return { alerts: result.rows.map(row => ({ ...row, opened_at: row.opened_at.toISOString() })) };
+  });
 
   typed.get('/api/riders/:id/offers', {
     preHandler: [authenticate],

@@ -4,6 +4,8 @@ Target workload: **300 concurrent `READY` orders / 100 riders in 2 minutes**, **
 
 ## 1. Trigger & Queue Contract
 
+[Phase 8](DISPATCH_ROADMAP.md#phase-8--reliability-and-recovery) stages order, payment and offer events in PostgreSQL. The relay publishes and schedules initial dispatch, offer timeout and redispatch jobs after commit. The watchdog reassigns dropped riders before pickup and opens admin alerts after pickup.
+
 After an order reaches `READY`, the API queues a BullMQ job on `dispatch-order`. The initial job ID is `dispatch-<orderId>`. Expiry and decline jobs include the offer ID. Delayed retries and sweeper replacements use `dispatch-<orderId>-att-v<version>` so concurrent sweeps can share one queued job. Completed and exhausted dispatch jobs are removed to allow later recovery.
 
 Every five seconds by default the worker expires up to 200 overdue offers and checks up to 200 unassigned `READY` orders in `SEARCHING`, `OFFERED` or `ESCALATED`. An order needs a dispatch job when there is no `CREATED` offer and `next_dispatch_at` is null or due. Workers check the deadline again under the order lock. Duplicate jobs cannot spend multiple retries during the same backoff.

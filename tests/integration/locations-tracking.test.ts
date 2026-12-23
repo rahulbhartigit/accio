@@ -10,7 +10,7 @@ import { redis } from '../../src/common/redis.js';
 import { findNearestOnlineRiders, flushLocationHistory, REDIS_KEYS, seedRiderLocation, setRiderActiveOrder } from '../../src/modules/locations/service.js';
 import { computeWebhookSignature } from '../../src/modules/payments/signature.js';
 import { toolGetRiderLocationAndEta } from '../../src/modules/support-ai/tools.js';
-import { replayTrackingEvents } from '../../src/modules/tracking/publisher.js';
+import { replayTrackingEvents, publishTrackingEvent, streamKey } from '../../src/modules/tracking/publisher.js';
 
 interface ParsedSseEvent {
   id: string | null;
@@ -123,7 +123,7 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
     expect((await submit({ sequence: 1, timestamp: new Date(now - 1000).toISOString(), accuracy_m: 7 })).statusCode).toBe(200);
     const state = () => Promise.all([
       redis.hgetall(REDIS_KEYS.riderPos(rider1Id)), redis.zscore(REDIS_KEYS.ridersLastSeen, rider1Id),
-      redis.zscore(REDIS_KEYS.ridersGeo, rider1Id), redis.llen(REDIS_KEYS.historyQueue),
+      redis.zscore(REDIS_KEYS.ridersGeo, rider1Id), redis.xlen(REDIS_KEYS.historyQueue),
       redis.hget('riders:h3:membership', rider1Id),
     ]);
     const before = await state();
@@ -470,5 +470,69 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
     expect(events.at(-1)).toMatchObject({
       event: 'status', data: { order_id: orderId, status: 'DELIVERED', eta_minutes: 0 },
     });
+  });
+
+  it('survives failure before history commit and replays an unacknowledged commit exactly once', async () => {
+    await flushLocationHistory();
+    const sampleId = randomUUID();
+    const sample = { rider_id:rider1Id, order_id:null, lat:28, lng:77, recorded_at:new Date().toISOString() };
+    await redis.xadd(REDIS_KEYS.historyQueue,'*','id',sampleId,'sample',JSON.stringify(sample));
+    const count = async () => (await db.query('SELECT id FROM rider_location_history WHERE sample_id=$1',[sampleId])).rowCount;
+    try {
+      vi.spyOn(db,'query').mockRejectedValueOnce(new Error('database unavailable'));
+      await expect(flushLocationHistory()).rejects.toThrow('database unavailable');
+      expect(await count()).toBe(0);
+      expect(await redis.xlen(REDIS_KEYS.historyQueue)).toBe(1);
+      vi.spyOn(redis,'xdel').mockRejectedValueOnce(new Error('lost ack'));
+      await expect(flushLocationHistory()).rejects.toThrow('lost ack');
+      expect(await count()).toBe(1);
+      expect(await redis.xlen(REDIS_KEYS.historyQueue)).toBe(1);
+    } finally { vi.restoreAllMocks(); }
+    await Promise.all([flushLocationHistory(),flushLocationHistory()]);
+    expect(await count()).toBe(1);
+    expect(await redis.xlen(REDIS_KEYS.historyQueue)).toBe(0);
+  });
+
+  it('drains the previous list format without overwriting a newer rider snapshot', async () => {
+    const sample = { rider_id:rider1Id,order_id:null,lat:28,lng:77,recorded_at:new Date(Date.now()-120_000).toISOString() };
+    await db.query('UPDATE riders SET last_lat=30,last_seen_at=now() WHERE id=$1',[rider1Id]);
+    await redis.rpush('loc:history:queue',JSON.stringify(sample));
+    expect(await flushLocationHistory()).toBe(1);
+    expect((await db.query('SELECT last_lat FROM riders WHERE id=$1',[rider1Id])).rows[0].last_lat).toBe(30);
+    expect(await redis.llen('loc:history:queue')).toBe(0);
+  });
+
+  it.each(['trimmed','lost','future','invalid','revoked'])('sends a fresh snapshot for a %s cursor and resumes authorized live updates', async mode => {
+    const id = await assignOrder('READY');
+    const key = streamKey(id);
+    const cursor = await publishTrackingEvent(id,'status',{status:'READY'});
+    await publishTrackingEvent(id,'location',{rider_id:rider1Id,lat:1,lng:1});
+    if (mode === 'trimmed') await redis.xtrim(key,'MAXLEN',1);
+    if (mode === 'lost') await redis.del(key);
+    const res = await fetch(`${baseUrl}/api/orders/${id}/track`, {
+      headers: {authorization:'Bearer '+customerToken,
+        'last-event-id': mode === 'future' ? '9999999999999-0' : mode === 'invalid' ? 'bad' : cursor!},
+      signal:AbortSignal.timeout(4000),
+    });
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let data = '';
+    async function read(n: number) {
+      while (parseSseChunk(data).length < n) {
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error('unexpected end');
+        data += decoder.decode(chunk.value);
+      }
+      return parseSseChunk(data);
+    }
+    try {
+      expect((await read(1))[0]).toMatchObject({event:'snapshot',data:{rider_id:rider2Id}});
+      await publishTrackingEvent(id,'location',{rider_id:rider1Id,lat:1,lng:1});
+      await pingRider(28.619);
+      expect((await read(2))[1]).toMatchObject({event:'location',data:{rider_id:rider2Id,lat:28.619}});
+    } finally {
+      await reader.cancel();
+      await finishOrder(id,'CANCELLED');
+    }
   });
 });

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { withTransaction } from '../../common/db.js';
 import { AppError } from '../../common/errors.js';
 import type { OrderStatus, PaymentStatus } from '../../common/types.js';
-import { publishTrackingEvent } from '../tracking/publisher.js';
+import { notifyCommitted, stageEvent } from '../tracking/outbox.js';
 
 export interface PaymentWebhookPayload {
   id: string;
@@ -120,17 +120,10 @@ export async function processPaymentWebhook(
       [payload.id],
     );
 
+    await stageEvent(tx, order.id, 'payment', { payment_status: 'SUCCEEDED', amount: payload.data.amount });
     return { status: 'applied' as const, emitPayment: true, orderId: order.id, amount: payload.data.amount };
   });
 
-  if (outcome.emitPayment && outcome.orderId) {
-    await publishTrackingEvent(outcome.orderId, 'payment', {
-      order_id: outcome.orderId,
-      payment_status: 'SUCCEEDED',
-      amount: outcome.amount,
-      ts: new Date().toISOString(),
-    });
-  }
-
+  if (outcome.emitPayment && outcome.orderId) await notifyCommitted(outcome.orderId);
   return { received: true, status: outcome.status };
 }

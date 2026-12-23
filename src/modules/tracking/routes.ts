@@ -32,6 +32,8 @@ interface OrderTrackRow {
   dropoff_lng: number;
   eta_minutes: number | null;
   accepted_at: Date | null;
+  support_alert: boolean;
+  version: number;
 }
 
 function formatSseFrame(envelope: TrackingEnvelope): string {
@@ -71,14 +73,15 @@ export function registerTrackingRoutes(app: FastifyInstance): void {
       throw new AppError(403, 'FORBIDDEN', 'Only the owning customer or an admin may track an order');
     }
 
-    const { rows } = await db.query<OrderTrackRow>(
+    const loadOrder = () => db.query<OrderTrackRow>(
       `SELECT id, customer_id, assigned_rider_id, status, payment_status, dispatch_state,
-              pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, eta_minutes, accepted_at
+              pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, eta_minutes, accepted_at, version,
+              EXISTS(SELECT 1 FROM delivery_alerts WHERE order_id=orders.id AND resolved_at IS NULL) AS support_alert
        FROM orders
        WHERE id = $1`,
       [orderId],
     );
-    const order = rows[0];
+    let order = (await loadOrder()).rows[0];
     if (!order) {
       throw new AppError(404, 'NOT_FOUND', 'Order not found');
     }
@@ -120,11 +123,22 @@ export function registerTrackingRoutes(app: FastifyInstance): void {
       res.write(chunk);
     };
 
-    const sendEvent = (envelope: TrackingEnvelope): boolean => {
+    let snapshotVersion = 0;
+    const sendEvent = async (envelope: TrackingEnvelope): Promise<boolean> => {
+      if (closed) return false;
+      if (typeof envelope.data.version === 'number' && envelope.data.version <= snapshotVersion) return false;
       if (lastSentStreamId && compareStreamIds(envelope.id, lastSentStreamId) <= 0) {
         return false;
       }
-      if (terminal && envelope.event === 'location') return false;
+      if (envelope.event === 'location') {
+        if (terminal || !envelope.data.rider_id) return false;
+        // Check the assignment at delivery time for both live and replayed GPS.
+        const current = await db.query(
+          `SELECT 1 FROM orders WHERE id=$1 AND assigned_rider_id=$2 AND status IN ('READY','PICKED_UP')
+             AND date_trunc('milliseconds',assigned_at) IS NOT DISTINCT FROM $3::timestamptz`,
+          [orderId, envelope.data.rider_id, envelope.data.assigned_at ?? null]);
+        if (!current.rowCount) return false;
+      }
       if (envelope.event === 'status' &&
           (envelope.data.status === 'DELIVERED' || envelope.data.status === 'CANCELLED')) {
         terminal = true;
@@ -134,9 +148,13 @@ export function registerTrackingRoutes(app: FastifyInstance): void {
       return true;
     };
 
+    let delivery = Promise.resolve();
+    const enqueue = (event: TrackingEnvelope) => {
+      delivery = delivery.then(async () => { await sendEvent(event); }).catch(() => { res.end(); });
+    };
     const unsubscribe = await trackingHub.subscribe(orderId, user.sub, (event) => {
       if (replaying) buffer.push(event);
-      else sendEvent(event);
+      else enqueue(event);
     });
 
     const heartbeat = setInterval(() => {
@@ -157,13 +175,18 @@ export function registerTrackingRoutes(app: FastifyInstance): void {
     try {
       let sentReplay = false;
       if (lastEventId) {
-        const missed = await replayTrackingEvents(orderId, lastEventId).catch(() => []);
+        const missed = await replayTrackingEvents(orderId, lastEventId, true).catch(() => []);
         for (const envelope of missed) {
-          if (sendEvent(envelope)) sentReplay = true;
+          if (await sendEvent(envelope)) sentReplay = true;
         }
       }
 
       if (!sentReplay) {
+        // Subscription is already buffering. Never retain a future or lost cursor.
+        lastSentStreamId = null;
+        order = (await loadOrder()).rows[0]!;
+        snapshotVersion = order.version;
+        terminal = order.status === 'DELIVERED' || order.status === 'CANCELLED';
         const riderPos = await getActiveRiderPosition(order).catch(() => null);
         const eta = computeEta({
           status: order.status,
@@ -178,6 +201,8 @@ export function registerTrackingRoutes(app: FastifyInstance): void {
           order_id: order.id,
           status: order.status,
           payment_status: order.payment_status,
+          support_alert: order.support_alert,
+          version: order.version,
           dispatch_state: order.dispatch_state,
           rider_id: order.assigned_rider_id,
           lat: riderPos?.lat ?? null,
@@ -189,7 +214,7 @@ export function registerTrackingRoutes(app: FastifyInstance): void {
       }
 
       replaying = false;
-      for (const envelope of buffer) sendEvent(envelope);
+      for (const envelope of buffer) enqueue(envelope);
       buffer.length = 0;
     } catch {
       cleanup();

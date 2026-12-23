@@ -1,3 +1,4 @@
+import { checkOfflineAssignments } from './recovery.js';
 import { roadTimes, type RoadTimes } from './routing.js';
 import { redis } from '../../common/redis.js';
 import { dispatchWeights, rankRiders, type RiderStats } from './scoring.js';
@@ -14,11 +15,10 @@ import {
   setRiderActiveOrder,
 } from '../locations/service.js';
 import { pruneExpiredIdempotencyKeys } from '../orders/service.js';
-import { publishTrackingEvent } from '../tracking/publisher.js';
+import { flushOutbox, notifyCommitted, stageEvent } from '../tracking/outbox.js';
 import {
   cancelOfferTimeoutBestEffort,
   enqueueDispatchOrder,
-  enqueueOfferTimeout,
 } from './queues.js';
 
 interface OrderDispatchRow {
@@ -232,20 +232,15 @@ export async function processDispatchJob(orderId: string): Promise<{
       [orderId, round, newRound ? 1 : order.dispatch_attempts + 1],
     );
 
+    await stageEvent(tx, orderId, 'offer', {
+      offer_id: offer.id, rider_id: offer.rider_id, status: 'CREATED', expires_at: offer.expires_at.toISOString(),
+    });
     return { kind: 'OFFERED' as const, offer };
   });
 
   // Post-commit side effects
   if (outcome.kind === 'OFFERED') {
-    await enqueueOfferTimeout(outcome.offer.id, orderId, config.OFFER_TTL_SECONDS * 1_000);
-    await publishTrackingEvent(orderId, 'offer', {
-      order_id: orderId,
-      offer_id: outcome.offer.id,
-      rider_id: outcome.offer.rider_id,
-      status: 'CREATED',
-      expires_at: outcome.offer.expires_at.toISOString(),
-      ts: new Date().toISOString(),
-    });
+    await notifyCommitted(orderId);
     return { kind: 'OFFERED', offerId: outcome.offer.id, riderId: outcome.offer.rider_id };
   }
 
@@ -363,6 +358,7 @@ export async function acceptOffer(riderId: string, offerId: string): Promise<{
          WHERE id = $1`,
         [order.id],
       );
+      await stageEvent(tx, order.id, 'offer', { offer_id: offerId, rider_id: riderId, status: 'EXPIRED' });
       // Return (do NOT throw inside tx!) so expiry + load release COMMIT!
       return { kind: 'LATE_EXPIRED' as const, orderId: order.id, attempts: order.dispatch_attempts };
     }
@@ -379,6 +375,11 @@ export async function acceptOffer(riderId: string, offerId: string): Promise<{
       [order.id, riderId],
     );
 
+    await stageEvent(tx, order.id, 'offer', { offer_id: offerId, rider_id: riderId, status: 'ACCEPTED' });
+    await stageEvent(tx, order.id, 'status', {
+      from_status: order.status, status: order.status, dispatch_state: 'ASSIGNED',
+      rider_id: riderId, eta_minutes: order.eta_minutes,
+    });
     return { kind: 'OK' as const, orderId: order.id, idempotent: false, status: order.status, eta: order.eta_minutes };
   });
 
@@ -386,23 +387,7 @@ export async function acceptOffer(riderId: string, offerId: string): Promise<{
     if (!outcome.idempotent) {
       await cancelOfferTimeoutBestEffort(offerId);
       await setRiderActiveOrder(riderId, outcome.orderId).catch(() => undefined);
-      const ts = new Date().toISOString();
-      await publishTrackingEvent(outcome.orderId, 'offer', {
-        order_id: outcome.orderId,
-        offer_id: offerId,
-        rider_id: riderId,
-        status: 'ACCEPTED',
-        ts,
-      });
-      await publishTrackingEvent(outcome.orderId, 'status', {
-        order_id: outcome.orderId,
-        from_status: outcome.status,
-        status: outcome.status,
-        dispatch_state: 'ASSIGNED',
-        rider_id: riderId,
-        eta_minutes: outcome.eta,
-        ts,
-      });
+      await notifyCommitted(outcome.orderId);
     }
     return {
       offer_id: offerId,
@@ -413,17 +398,7 @@ export async function acceptOffer(riderId: string, offerId: string): Promise<{
   }
 
   if (outcome.kind === 'LATE_EXPIRED') {
-    await publishTrackingEvent(outcome.orderId, 'offer', {
-      order_id: outcome.orderId,
-      offer_id: offerId,
-      rider_id: riderId,
-      status: 'EXPIRED',
-      ts: new Date().toISOString(),
-    });
-    await enqueueDispatchOrder(outcome.orderId, 'OFFER_EXPIRED', {
-      attemptKey: `exp-${offerId}`,
-      delayMs: 0,
-    });
+    await notifyCommitted(outcome.orderId);
     throw new AppError(409, 'OFFER_EXPIRED', 'Offer expired before accept was processed');
   }
 
@@ -495,24 +470,12 @@ export async function declineOffer(riderId: string, offerId: string): Promise<{
       redispatch = true;
     }
 
+    if (redispatch) await stageEvent(tx, order.id, 'offer', { offer_id: offerId, rider_id: riderId, status: 'DECLINED' });
     return { redispatch, orderId: order.id };
   });
 
   await cancelOfferTimeoutBestEffort(offerId);
-  if (outcome.redispatch) {
-    await publishTrackingEvent(outcome.orderId, 'offer', {
-      order_id: outcome.orderId,
-      offer_id: offerId,
-      rider_id: riderId,
-      status: 'DECLINED',
-      ts: new Date().toISOString(),
-    });
-    await enqueueDispatchOrder(outcome.orderId, 'OFFER_DECLINED', {
-      attemptKey: `dec-${offerId}`,
-      delayMs: 0,
-    });
-  }
-
+  if (outcome.redispatch) await notifyCommitted(outcome.orderId);
   return { offer_id: offerId, order_id: meta.order_id, status: 'DECLINED' };
 }
 
@@ -572,23 +535,11 @@ export async function expireOffer(offerId: string): Promise<{ expired: boolean; 
       redispatch = true;
     }
 
+    if (redispatch) await stageEvent(tx, order.id, 'offer', { offer_id: offerId, rider_id: meta.rider_id, status: 'EXPIRED' });
     return { expired: true, redispatch, orderId: order.id };
   });
 
-  if (outcome.expired && outcome.redispatch) {
-    await publishTrackingEvent(outcome.orderId, 'offer', {
-      order_id: outcome.orderId,
-      offer_id: offerId,
-      rider_id: meta.rider_id,
-      status: 'EXPIRED',
-      ts: new Date().toISOString(),
-    });
-    await enqueueDispatchOrder(outcome.orderId, 'OFFER_EXPIRED', {
-      attemptKey: `exp-${offerId}`,
-      delayMs: 0,
-    });
-  }
-
+  if (outcome.expired && outcome.redispatch) await notifyCommitted(outcome.orderId);
   return { expired: outcome.expired, redispatched: outcome.redispatch };
 }
 
@@ -600,6 +551,8 @@ export async function runSweeperTick(): Promise<{
   flushedHistory: number;
 }> {
   sweepTickCount += 1;
+  await flushOutbox();
+  await checkOfflineAssignments();
 
   // 1) Overdue active offers missed by delayed job
   const overdueOffers = await db.query<{ id: string }>(
@@ -645,6 +598,7 @@ export async function runSweeperTick(): Promise<{
 
   // 4) Prune old history roughly every 120 ticks (~10 min at 5s interval)
   if (sweepTickCount % 120 === 0) {
+    await db.query("DELETE FROM order_outbox WHERE published_at < now() - interval '48 hours'");
     await pruneOldLocationHistory().catch((error) => console.error('Location history prune error', error));
   }
 

@@ -24,7 +24,9 @@
     "test:stop": "docker compose -f compose.test.yml down",
     "benchmark:dispatch": "sh scripts/benchmark-dispatch.sh",
     "benchmark:phase7": "sh scripts/benchmark-dispatch.sh phase7",
-    "benchmark:bridge": "DOTENV_CONFIG_PATH=/dev/null DATABASE_URL=postgresql://localhost/unused tsx scripts/benchmark-bridge.ts"
+    "benchmark:bridge": "DOTENV_CONFIG_PATH=/dev/null DATABASE_URL=postgresql://localhost/unused tsx scripts/benchmark-bridge.ts",
+    "benchmark:phase8": "sh scripts/benchmark-dispatch.sh phase8",
+    "benchmark:recovery": "sh scripts/benchmark-recovery.sh"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.2",

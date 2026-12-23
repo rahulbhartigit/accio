@@ -4,9 +4,8 @@ import type { Role } from '../../common/auth.js';
 import { db, withTransaction } from '../../common/db.js';
 import { AppError } from '../../common/errors.js';
 import type { DispatchState, OrderStatus, PaymentStatus } from '../../common/types.js';
-import { enqueueDispatchOrder } from '../dispatch/queues.js';
 import { removeRiderActiveOrder } from '../locations/service.js';
-import { publishTrackingEvent } from '../tracking/publisher.js';
+import { notifyCommitted, stageEvent } from '../tracking/outbox.js';
 import { validateTransition } from './state-machine.js';
 
 export interface OrderItemInput {
@@ -253,21 +252,13 @@ export async function createOrder(
       [customerId, idempotencyKey, orderRow.id, JSON.stringify(canonical)],
     );
 
+    await stageEvent(tx, orderRow.id, 'status', {
+      from_status: null, status: 'PLACED', dispatch_state: 'IDLE', rider_id: null, eta_minutes: null,
+    });
     return { statusCode: 201 as const, order: canonical, replayed: false };
   });
 
-  if (!result.replayed) {
-    await publishTrackingEvent(result.order.id, 'status', {
-      order_id: result.order.id,
-      from_status: null,
-      status: 'PLACED',
-      dispatch_state: 'IDLE',
-      rider_id: null,
-      eta_minutes: null,
-      ts: new Date().toISOString(),
-    });
-  }
-
+  if (!result.replayed) await notifyCommitted(result.order.id);
   return result;
 }
 
@@ -426,6 +417,16 @@ export async function transitionOrderStatus(
         params,
       );
       const updated = updatedRes.rows[0]!;
+      if (toStatus === 'DELIVERED' || toStatus === 'CANCELLED') {
+        await tx.query('UPDATE delivery_alerts SET resolved_at=now() WHERE order_id=$1 AND resolved_at IS NULL', [orderId]);
+      }
+      await stageEvent(tx, orderId, 'status', {
+        from_status: order.status, status: updated.status, dispatch_state: updated.dispatch_state,
+        rider_id: updated.assigned_rider_id, eta_minutes: updated.eta_minutes,
+      });
+      for (const offerId of offerIdsToCancel) {
+        await stageEvent(tx, orderId, 'offer', { offer_id: offerId, status: 'CANCELLED' });
+      }
 
       await tx.query(
         `INSERT INTO order_status_history (order_id, from_status, to_status, actor_id, actor_role, note)
@@ -455,29 +456,7 @@ export async function transitionOrderStatus(
       await removeRiderActiveOrder(outcome.releasedRiderId, orderId).catch(() => undefined);
     }
 
-    if (toStatus === 'READY') {
-      await enqueueDispatchOrder(orderId, 'READY');
-    }
-
-    await publishTrackingEvent(orderId, 'status', {
-      order_id: orderId,
-      from_status: outcome.fromStatus,
-      status: outcome.order.status,
-      dispatch_state: outcome.order.dispatch_state,
-      rider_id: outcome.order.assigned_rider_id,
-      eta_minutes: outcome.order.eta_minutes,
-      ts: new Date().toISOString(),
-    });
-
-    for (const offerId of outcome.cancelledOfferIds) {
-      await publishTrackingEvent(orderId, 'offer', {
-        order_id: orderId,
-        offer_id: offerId,
-        status: 'CANCELLED',
-        ts: new Date().toISOString(),
-      });
-    }
-
+    await notifyCommitted(orderId);
     return outcome.order;
   }
 

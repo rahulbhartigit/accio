@@ -10,7 +10,7 @@ One modular TypeScript codebase, one Docker image, two runtime processes (`api` 
 | `auth` | `src/modules/auth/` | `scrypt` password hashing, JWT sign/verify (`jose`), `authenticate` + `requireRole` hooks, `/api/auth/register`, `/api/auth/login` | `users` |
 | `orders` | `src/modules/orders/` | Order creation with `Idempotency-Key`, state machine transitions, cancellation rules, `GET /api/orders/:id`, emits `order.status_changed` & enqueues `dispatch-order` on `READY` | `orders`, `order_items`, `order_status_history`, `idempotency_keys` |
 | `payments` | `src/modules/payments/` | Raw-body capture, HMAC-SHA256 verification (`X-Signature`), timestamp skew check, replay protection (`payment_events`), marks `orders.payment_status = 'SUCCEEDED'` | `payments`, `payment_events`, `orders` (payment cols) |
-| `locations` | `src/modules/locations/` | `POST /api/riders/:id/location` ingestion, Redis GEO/ZSET pipeline, online/offline detection (60s threshold), sampled history flush to Postgres, ETA calculator | Redis `riders:geo`, `riders:last_seen`, `rider:pos:*`, `rider:active_orders:*`, `loc:history:queue`, `rider_location_history` |
+| `locations` | `src/modules/locations/` | `POST /api/riders/:id/location` ingestion, Redis GEO/ZSET pipeline, online/offline detection (60s threshold), sampled history flush to Postgres, ETA calculator | Redis `riders:geo`, `riders:last_seen`, `rider:pos:*`, `rider:active_orders:*`, `loc:history:stream`, `rider_location_history` |
 | `dispatch` | `src/modules/dispatch/` | BullMQ queues (`dispatch-order`, `offer-timeout`), worker processor, 5s sweeper, candidate lookup, atomic Postgres offer claim/accept/expire/decline, `GET /api/riders/:id/offers`, `POST /api/riders/:id/offers/:offerId/accept` | `offers`, `riders.active_load`, `orders.assigned_rider_id`, `orders.dispatch_state` |
 | `tracking` | `src/modules/tracking/` | Event publisher (`XADD` stream + `PUBLISH` pub/sub), multiplexed Redis subscriber per API process, `GET /api/orders/:id/track` SSE handler with `Last-Event-ID` resume and 15s heartbeat | Redis `track:order:*`, `track:stream:*` |
 | `support-ai` | `src/modules/support-ai/` | `POST /api/support/ask`, grounded read-only tools, `LLMProvider` (`bedrock` / `gemini` / `none`), deterministic fallback, rule-based delay classifier + `GET /api/admin/orders/:id/delays` | `delay_classifications`, reads `orders`/`offers`/`locations` |
@@ -163,15 +163,16 @@ sequenceDiagram
     C->>API: GET /api/orders/:id/track (Bearer JWT, optional Last-Event-ID)
     API->>PG: Verify order exists & caller authorized
     API-->>C: 200 text/event-stream (X-Accel-Buffering: no)
-    alt Last-Event-ID provided
+    API->>R: Subscribe and buffer live events
+    alt Last-Event-ID retained
         API->>R: XRANGE track:stream:{orderId} (lastId +
         API-->>C: Replay missed events
-    else fresh connect
+    else fresh connect or lost cursor
         API->>PG: Load current order state
         API->>R: Read rider GEO + ETA
         API-->>C: event: snapshot
     end
-    API->>API: Register response in local Map<orderId, Set<Reply>>
+    API->>API: Drain buffered events and continue live delivery
     loop every 5s
         D->>API: POST /api/riders/:id/location
         API->>R: GEOADD + ZADD + compute ETA + XADD + PUBLISH track:order:{orderId}

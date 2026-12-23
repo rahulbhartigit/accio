@@ -191,7 +191,12 @@ Must include **`id`**, **`status`**, and **`total`** (exact brief requirement).
   - `location`: `{ order_id, rider_id, lat, lng, heading, speed_kmh, eta_minutes, phase: "TO_RESTAURANT"|"TO_CUSTOMER", ts }`
   - `payment`: `{ order_id, payment_status: "SUCCEEDED", amount, ts }`
   - Heartbeat comment every 15s: `: ping\n\n`
-- Resume behavior: if `Last-Event-ID` is provided, replays `XRANGE track:stream:{orderId} (<lastId> +` before switching to live Pub/Sub (deduping by stream ID). If stream expired/empty, sends fresh `snapshot`.
+- Resume requires the exact cursor to remain in the stream. A missing, expired, invalid, future or trimmed cursor yields a current snapshot. GPS events are filtered by current assignment.
+- Snapshots include `version` and `support_alert`. Outbox events include `event_id` and `version`. A dropout may emit offer status `REASSIGNED` followed by READY with reason `RIDER_OFFLINE_BEFORE_PICKUP`, or PICKED_UP with `support_alert=true` and reason `RIDER_OFFLINE_AFTER_PICKUP`.
+
+#### `GET /api/admin/delivery-alerts` (admin only)
+
+Returns HTTP 200 with `{ "alerts": [ { "order_id": "uuid", "rider_id": "uuid", "opened_at": "ISO timestamp" } ] }` for unresolved post-pickup incidents. Missing credentials return 401. Other roles receive 403.
 - Authorization: a customer may subscribe only when `orders.customer_id === jwt.sub`; `admin` may subscribe to any order. Restaurants and riders are denied (`403`) even if associated with the order.
 - Errors before stream opens: `401`, `403`, `404`.
 

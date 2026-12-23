@@ -56,6 +56,7 @@ const envSchema = z.object({
   DISPATCH_RETRY_BASE_MS: z.coerce.number().int().positive().default(2_000),
   DISPATCH_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(8),
   RIDER_OFFLINE_THRESHOLD_SECONDS: z.coerce.number().int().positive().default(60),
+  RIDER_DROPOUT_GRACE_SECONDS: z.coerce.number().int().positive().default(60),
   RIDER_AVG_SPEED_KMH: z.coerce.number().positive().default(25),
   RIDER_DEFAULT_CAPACITY: z.coerce.number().int().min(1).max(10).default(2),
   RESTAURANT_PREP_ETA_MIN: z.coerce.number().int().nonnegative().default(10),

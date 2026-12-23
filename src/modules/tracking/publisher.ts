@@ -53,10 +53,13 @@ export async function publishTrackingEvent(
 export async function replayTrackingEvents(
   orderId: string,
   lastEventId: string,
+  requireCursor = false,
 ): Promise<TrackingEnvelope[]> {
-  // Exclusive start ID in Redis XRANGE uses '(' prefix
-  const start = lastEventId.startsWith('(') ? lastEventId : `(${lastEventId}`;
-  const entries = await redis.xrange(streamKey(orderId), start, '+');
+  // One inclusive read checks membership and captures the suffix atomically.
+  if (!/^\d{1,20}-\d{1,20}$/.test(lastEventId)) return [];
+  const entries = await redis.xrange(streamKey(orderId), lastEventId, '+');
+  if (entries[0]?.[0] === lastEventId) entries.shift();
+  else if (requireCursor) return [];
   const events: TrackingEnvelope[] = [];
   for (const [id, fields] of entries) {
     let eventName: TrackingEventName = 'status';

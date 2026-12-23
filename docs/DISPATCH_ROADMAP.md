@@ -1,6 +1,6 @@
 # Dispatch implementation plan, phases 6–10
 
-The original [hackathon roadmap](ROADMAP.md) covers the initial backend. This plan extends that work. Phases 6 and 7 are implemented. The baseline remains available for evaluation and rollback.
+The original [hackathon roadmap](ROADMAP.md) covers the initial backend. This plan extends that work. Phases 6–8 are implemented. The baseline remains available for evaluation and rollback.
 
 ## Phase 6 — Intelligent allocation
 
@@ -68,10 +68,26 @@ Rebuild with `docker compose up -d --build api worker`. Set `H3_ENABLED=false` a
 
 ## Phase 8 — Reliability and recovery
 
-1. Add an outbox in the domain transaction, publish with retries and deduplicate by event ID and aggregate version. Move sampled GPS history to Redis Streams with acknowledgement after database commit.
-2. Add an offline grace period and watchdog. Before pickup, lock the order, rider and offer, retire the old acceptance with a historical state, release exactly one slot, revoke tracking access and redispatch. After pickup, alert support and inform the customer. Preserve custody.
-3. Detect trimmed SSE history and send a current snapshot before continuing. Rebuild location indexes from valid pings.
-4. Test crashes before and after publish, redelivery, Redis restart, expired replay cursors and pickup racing reassignment. Confirm exactly one current assignment and no stale rider location disclosure.
+Implemented in migration 005 and the API and worker. Rebuild together with `docker compose up -d --build api worker`. The migration adds an enum value and new tables and columns. Apply it before starting the new processes. Stop older workers before rollout to avoid concurrent drains of the legacy history list. See [the paired benchmark and recovery tests](PHASE8_BENCHMARK.md).
+
+### Order events
+
+- Status changes, successful payment events and offer lifecycle changes write to `order_outbox` in the same transaction as the order update. Each row carries an identity, order version, kind and payload. The API or worker attempts delivery after commit. The worker sweeper retries later if needed.
+- Each pass leases the oldest pending event per order across up to 32 orders, for at most ten passes. SQL locks are released before publishing. A crashed publisher loses its lease after 30 seconds. Failures retry with exponential backoff from 2 seconds to 5 minutes. Successful rows are eligible for pruning after 48 hours.
+- Redis Lua checks the last (version, event ID) pair per order before stream append and Pub/Sub delivery. Two events such as offer acceptance and assignment can share a version. Retried BullMQ jobs use deterministic IDs and still pass through the original order and offer guards. Retry deadlines and the database sweeper remain the fallback for lost jobs.
+- Delivery is at least once. The Redis deduplication marker expires after two hours. Consumers retaining events longer should deduplicate by order and event ID. Already published streams are ephemeral. Reconnect using a snapshot after Redis loss. GPS events stay on the live tracking path.
+
+### Rider dropout
+
+1. Each worker sweep checks up to 200 least recently checked active assignments. The normal heartbeat cutoff is 60 seconds. First observation of an absent or stale heartbeat starts a separate PostgreSQL grace period (`RIDER_DROPOUT_GRACE_SECONDS=60`). A fresh heartbeat clears it. These intervals plus scheduling determine the actual delay.
+2. For READY orders after grace, lock order then rider, check heartbeat again, retire the accepted offer as `REASSIGNED`, release one slot and clear assignment and ETA. The worker searches again in the same round so the previous rider is excluded. The old rider loses order access. Delivery of GPS events checks both current rider ID and assignment time.
+3. For PICKED_UP orders retain custody and load. Create one open delivery alert, publish a status event with `support_alert=true`, and expose the alert to admins. Delivery or cancellation resolves it. This is an internal support queue without an external paging integration.
+
+### GPS history and tracking
+
+The API appends UUID-tagged samples to `loc:history:stream`. A worker reads up to 500 samples and writes history plus newer rider snapshots in one SQL statement. It acknowledges by deleting those entries only after commit. Replays hit the sample UUID uniqueness constraint. The worker converts remaining Phase 7 list items to stream entries atomically. Malformed entries leave a diagnostic stream ID. Redis persistence still determines survival of samples that have not reached PostgreSQL.
+
+Subscribe before replay. If a supplied SSE cursor is absent, invalid, trimmed or ahead of the stream, send a current snapshot and resume buffered updates. Recheck GPS authorization for both replay and live fanout. New valid fixes repopulate Redis indexes after loss.
 
 ## Phase 9 — Advanced matching
 

@@ -6,8 +6,8 @@ export TEST_PG_PORT=55434 TEST_REDIS_PORT=56381
 export DATABASE_URL=postgresql://tomato:tomato@127.0.0.1:55434/tomato_test
 export REDIS_URL=redis://127.0.0.1:56381 DOTENV_CONFIG_PATH=/dev/null
 export ENABLE_EVAL_ENDPOINTS=true RATE_LIMIT_ENABLED=true LLM_PROVIDER=none
-export RUN_WORKER_IN_PROCESS=false LOG_LEVEL=silent HOST=127.0.0.1 PORT=33456
-base=http://127.0.0.1:33456
+export RUN_WORKER_IN_PROCESS=false LOG_LEVEL=silent HOST=127.0.0.1 PORT=${BENCH_PORT:-23456}
+base=http://127.0.0.1:$PORT
 project="tomato-benchmark-$$"
 compose() { docker compose --env-file /dev/null -p "$project" -f compose.test.yml "$@"; }
 cleanup() {
@@ -16,14 +16,16 @@ cleanup() {
   compose down -v
 }
 npm run build
-node -e 'require("node:net").createServer().listen(33456, "127.0.0.1", function () { this.close() })'
+node -e 'require("node:net").createServer().listen(Number(process.env.PORT), "127.0.0.1", function () { this.close() })'
 export GPS_MAX_SPEED_KMH=3000 H3_ENABLED=true OSRM_URL=''
 runs="nearest_available weighted_greedy"
-if [ "${1:-}" = phase7 ]; then
+if [ "${1:-}" = phase7 ] || [ "${1:-}" = phase8 ]; then
   runs="phase6 phase7"
+  ref=c20f665
+  if [ "$1" = phase8 ]; then runs="phase7-base phase8"; ref=c139f33; fi
   baseline=$(mktemp -d)
   trap 'rm -rf "$baseline"' EXIT
-  git archive c20f665 | tar -x -C "$baseline"
+  git archive "$ref" | tar -x -C "$baseline"
   ln -s "$PWD/node_modules" "$baseline/node_modules"
   (cd "$baseline" && npm run build)
 fi
@@ -31,14 +33,16 @@ for strategy in $runs; do
   build=dist
   case "$strategy" in
     phase6) build="$baseline/dist"; export DISPATCH_STRATEGY=weighted_greedy ;;
-    phase7) export DISPATCH_STRATEGY=weighted_greedy OSRM_URL=http://127.0.0.1:33457
+    phase7-base|phase7|phase8)
+      if [ "$strategy" = phase7-base ]; then build="$baseline/dist"; fi
+      export DISPATCH_STRATEGY=weighted_greedy OSRM_URL=http://127.0.0.1:33457
       node scripts/road-fixture.mjs & fixture=$! ;;
     *) export DISPATCH_STRATEGY=$strategy ;;
   esac
   echo "Strategy $strategy"
   trap 'cleanup; if [ -n "${baseline:-}" ]; then rm -rf "$baseline"; fi' EXIT
   compose up -d --wait
-  npm run migrate:compiled
+  (cd "$build/.." && npm run migrate:compiled)
   node "$build"/src/server.js & api=$!
   node "$build"/src/worker.js & worker=$!
   for i in $(seq 1 30); do
@@ -65,6 +69,13 @@ SELECT allocation_decision->>'strategy' AS strategy, count(*) AS offers,
   round(avg(extract(epoch FROM delivered_at-ready_at)) FILTER (WHERE offers.status='ACCEPTED'),3) AS mean_delivery_seconds
 FROM offers JOIN orders ON orders.id=offers.order_id GROUP BY 1;
 SQL
+  if [ "$strategy" = phase8 ]; then
+    compose exec -T postgres-test psql -U tomato -d tomato_test -v ON_ERROR_STOP=1 -c "
+      SELECT count(*) AS events, count(*) FILTER (WHERE published_at IS NULL) AS pending,
+      count(*) FILTER (WHERE attempts>1) AS retried,
+      (SELECT count(*) FROM delivery_alerts) AS alerts,
+      (SELECT count(*) FROM rider_location_history) AS samples FROM order_outbox"
+  fi
   cleanup
   trap - EXIT
 done
