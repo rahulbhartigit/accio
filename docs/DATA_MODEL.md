@@ -142,6 +142,10 @@ Immutable audit trail feeding AI support timelines (`get_order_timeline`) and de
 
 Index: `idx_order_history_order ON order_status_history (order_id, created_at ASC)`
 
+### Matching fields (migration 006)
+
+Orders store `shortage_minutes` (0–30), `incentive_points` (0–100) and nullable `prep_checked_at` with an index for ACCEPTED orders. `dispatch:prep:{orderId}` is a 30-second Redis string containing a provisional rider ID. It grants no access or reservation.
+
 ### Recovery records (migration 005)
 
 - `orders.offline_since` starts the observed dropout window. `watchdog_checked_at` rotates active assignments through the worker.

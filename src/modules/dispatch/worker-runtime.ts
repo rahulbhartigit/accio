@@ -1,3 +1,4 @@
+import { createWindow } from './window.js';
 import { Worker } from 'bullmq';
 import { config } from '../../common/config.js';
 import { getBullMqConnectionOptions } from '../../common/redis.js';
@@ -7,7 +8,7 @@ import {
   type DispatchJobData,
   type OfferTimeoutJobData,
 } from './queues.js';
-import { expireOffer, processDispatchJob, runSweeperTick } from './service.js';
+import { expireOffer, processDispatchBatch, runSweeperTick } from './service.js';
 
 export interface WorkerHandle {
   close: () => Promise<void>;
@@ -22,10 +23,11 @@ export function startDispatchWorkers(options?: {
   const enableSweeper = options?.enableSweeper ?? true;
   const sweeperIntervalMs = options?.sweeperIntervalMs ?? config.SWEEPER_INTERVAL_MS;
 
+  const batches = createWindow(processDispatchBatch,concurrency);
   const dispatchWorker = new Worker<DispatchJobData>(
     DISPATCH_QUEUE_NAME,
     async (job) => {
-      await processDispatchJob(job.data.orderId);
+      await batches.submit(job.data.orderId);
     },
     {
       connection: getBullMqConnectionOptions(),
@@ -72,6 +74,7 @@ export function startDispatchWorkers(options?: {
         clearInterval(sweepTimer);
         sweepTimer = null;
       }
+      batches.flush();
       await Promise.allSettled([dispatchWorker.close(), timeoutWorker.close()]);
     },
   };

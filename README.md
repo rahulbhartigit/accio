@@ -84,6 +84,10 @@ Run `npm run test:stop` after stopping the evaluation server. The HTTP-only simu
 
 Each rider polls offers every 1.5 seconds and sends GPS updates every 5 seconds. Delivery spans pickup, halfway and dropoff updates. After order creation ends, the simulator allows up to 75 seconds for pending deliveries. Adjust this with `--drain-sec` for smaller fleets. Check `SIMULATOR_SUMMARY.passed` and the process exit code. Unexpected rate limits, failed requests, unfinished orders, tracking failures and invariant violations fail the run.
 
+### Advanced matching
+
+Phase 9 batches competing paid READY orders, checks combined trips and updates ETAs during rider shortages. Set `DISPATCH_BATCH_ENABLED=false` on the worker for greedy selection. See [the worker settings](docs/DISPATCH_ROADMAP.md#phase-9--advanced-matching) and [the Phase 8 comparison](docs/PHASE9_BENCHMARK.md). Use `npm run benchmark:phase9` for bursts or `npm run benchmark:matching` for constrained supply.
+
 ### Reliability and recovery
 
 Phase 8 adds a transactional order outbox, replayable sampled GPS history and a rider dropout watchdog. Admins can inspect open incidents at `GET /api/admin/delivery-alerts`. See [recovery settings and deployment](docs/DISPATCH_ROADMAP.md#phase-8--reliability-and-recovery) and [benchmark results](docs/PHASE8_BENCHMARK.md). Run `npm run benchmark:phase8` for the load comparison or `npm run benchmark:recovery` for fault injection on disposable services.

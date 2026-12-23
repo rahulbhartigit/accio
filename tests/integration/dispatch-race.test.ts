@@ -14,7 +14,7 @@ import { config } from '../../src/common/config.js';
 import { db } from '../../src/common/db.js';
 import { redis } from '../../src/common/redis.js';
 import { closeDispatchQueues, getDispatchQueue } from '../../src/modules/dispatch/queues.js';
-import { acceptOffer, expireOffer, processDispatchJob, runSweeperTick } from '../../src/modules/dispatch/service.js';
+import { acceptOffer, expireOffer, processDispatchJob, processDispatchBatch, prepareUpcomingOrders, runSweeperTick } from '../../src/modules/dispatch/service.js';
 import { startDispatchWorkers, type WorkerHandle } from '../../src/modules/dispatch/worker-runtime.js';
 import { REDIS_KEYS, seedRiderLocation } from '../../src/modules/locations/service.js';
 
@@ -426,8 +426,8 @@ describe('G1 Dispatch correctness & race tests', () => {
         await makeRetryDue(orderId);
         await processDispatchJob(orderId);
       }
-      const order = await db.query('SELECT dispatch_state FROM orders WHERE id = $1', [orderId]);
-      expect(order.rows[0].dispatch_state).toBe('ESCALATED');
+      const order = await db.query('SELECT dispatch_state,shortage_minutes,incentive_points FROM orders WHERE id = $1', [orderId]);
+      expect(order.rows[0]).toEqual({dispatch_state:'ESCALATED',shortage_minutes:0,incentive_points:0});
     } finally {
       await blocker.query('ROLLBACK');
       blocker.release();
@@ -795,5 +795,133 @@ describe('G1 Dispatch correctness & race tests', () => {
     await flushOutbox(id);
     expect(await replayTrackingEvents(id,'0-0')).toEqual(events);
     expect(await getDispatchQueue().getJob('dispatch-'+id)).toBeDefined();
+  });
+
+  async function zone(lat:number) {
+    const cust = await seedActor('customer',lat,77);
+    const rest = await seedActor('restaurant',lat,77);
+    return {
+      cust,rest,
+      ready: (offset=0) => seedReadyOrder(cust.id,rest.id,lat+offset,77),
+      rider: (offset=0,capacity=1) => seedActor('rider',lat+offset,77,capacity),
+    };
+  }
+
+  it('assigns the flexible order to a farther rider and fills both orders in one window',async () => {
+    const z = await zone(-12);
+    const near = await z.rider();
+    const far = await z.rider(0.02);
+    const flexible = await z.ready();
+    const constrained = await z.ready(-0.02);
+    await processDispatchBatch([flexible,constrained,flexible]);
+    const offers = await db.query(`SELECT order_id,rider_id,allocation_decision->>'matching' AS method
+      FROM offers WHERE order_id=ANY($1::uuid[])`,[[flexible,constrained]]);
+    expect(offers.rows).toHaveLength(2);
+    expect(offers.rows).toEqual(expect.arrayContaining([
+      {order_id:flexible,rider_id:far.id,method:'min_cost_flow'},
+      {order_id:constrained,rider_id:near.id,method:'min_cost_flow'},
+    ]));
+  });
+
+  it('rechecks an incompatible second dropoff before consuming the remaining slot', async () => {
+    const z = await zone(-13);
+    const rider = await z.rider(0,2);
+    const orders = [await z.ready(),await z.ready()];
+    await db.query('UPDATE orders SET dropoff_lat=pickup_lat+0.04 WHERE id=$1',[orders[0]]);
+    await db.query('UPDATE orders SET dropoff_lat=pickup_lat-0.04 WHERE id=$1',[orders[1]]);
+    await processDispatchBatch(orders);
+    expect((await db.query('SELECT active_load FROM riders WHERE id=$1',[rider.id])).rows[0].active_load).toBe(1);
+    expect((await db.query('SELECT count(*)::int AS n FROM offers WHERE order_id=ANY($1::uuid[])',[orders])).rows[0].n).toBe(1);
+  });
+
+  it('replans a locked target and honors capacity when workers replay a batch', async () => {
+    const z = await zone(-14);
+    const locked = await z.rider();
+    const a = await z.rider(0.002);
+    const b = await z.rider(0.003);
+    const ids = [await z.ready(),await z.ready()];
+    const client = await db.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT id FROM riders WHERE id=$1 FOR UPDATE',[locked.id]);
+      await Promise.all([processDispatchBatch(ids),processDispatchBatch(ids)]);
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+    }
+    const offers = await db.query('SELECT order_id,rider_id FROM offers WHERE order_id=ANY($1::uuid[])',[ids]);
+    expect(offers.rows.map(r => r.rider_id).sort()).toEqual([a.id,b.id].sort());
+    expect(offers.rows.map(r => r.order_id).sort()).toEqual([...ids].sort());
+  });
+
+  it('allocates scarce capacity by waiting age, not queue arrival order', async () => {
+    const z = await zone(-15);
+    const rider = await z.rider();
+    const recent = await z.ready();
+    const old = await z.ready(0.01);
+    await db.query("UPDATE orders SET ready_at=now()-interval '2 minutes' WHERE id=$1",[old]);
+    await processDispatchBatch([recent,old]);
+    expect((await db.query('SELECT order_id FROM offers WHERE rider_id=$1',[rider.id])).rows).toEqual([{order_id:old}]);
+    expect((await getOrderById(recent,z.cust.id,'customer')).incentive_points).toBe(5);
+  });
+
+  it('publishes bounded shortage ETAs without immediate redispatch and clears them on acceptance', async () => {
+    const z = await zone(-16);
+    const id = await z.ready();
+    expect((await processDispatchJob(id)).kind).toBe('RETRY');
+    const first = await getOrderById(id,z.cust.id,'customer');
+    expect(first.incentive_points).toBe(5);
+    expect(first.eta_minutes).toBeGreaterThan(4);
+    expect(await getDispatchQueue().getJob('dispatch-'+id)).toBeUndefined();
+    expect((await processDispatchJob(id)).kind).toBe('DONE');
+    expect((await replayTrackingEvents(id,'0-0')).map(e=>e.data.reason)).toEqual(['RIDER_SHORTAGE']);
+    await db.query(`UPDATE orders SET dispatch_attempts=$2, shortage_minutes=29,incentive_points=95,
+      next_dispatch_at=now() WHERE id=$1`,[id,config.DISPATCH_MAX_ATTEMPTS-1]);
+    await processDispatchJob(id);
+    const escalated = await getOrderById(id,z.cust.id,'customer');
+    expect(escalated).toMatchObject({dispatch_state:'ESCALATED',incentive_points:100});
+    expect(escalated.eta_minutes!).toBeGreaterThan(first.eta_minutes!);
+    expect((await replayTrackingEvents(id,'0-0')).at(-1)?.data.shortage_minutes).toBe(30);
+    const rider = await z.rider();
+    await makeRetryDue(id);
+    const offer = await processDispatchJob(id);
+    expect((await getOrderById(id,rider.id,'rider')).incentive_points).toBe(100);
+    await acceptOffer(rider.id,offer.offerId!);
+    const assigned = await getOrderById(id,z.cust.id,'customer');
+    expect(assigned.eta_minutes).toBeNull();
+    expect(assigned.incentive_points).toBeUndefined();
+  });
+
+  it('previews near-ready orders without reserving and discards offline predictions at READY',async () => {
+    const z = await zone(-17);
+    const rider = await z.rider();
+    const id = await z.ready();
+    const key = 'dispatch:prep:'+id;
+    await db.query("UPDATE orders SET status='ACCEPTED',accepted_at=now(),ready_at=NULL,dispatch_state='IDLE' WHERE id=$1",[id]);
+    await prepareUpcomingOrders();
+    expect(await redis.get(key)).toBeNull();
+    await db.query("UPDATE orders SET accepted_at=now()-interval '9 minutes' WHERE id=$1",[id]);
+    await prepareUpcomingOrders();
+    expect(await redis.get(key)).toBe(rider.id);
+    expect(await redis.ttl(key)).toBeGreaterThan(0);
+    expect((await processDispatchJob(id)).kind).toBe('DONE');
+    expect((await db.query('SELECT active_load FROM riders WHERE id=$1',[rider.id])).rows[0].active_load).toBe(0);
+    await redis.zadd(REDIS_KEYS.ridersLastSeen,Date.now()-90_000,rider.id);
+    const replacement = await z.rider(0.01);
+    await transitionOrderStatus(id,'READY',z.rest.id,'restaurant');
+    expect((await processDispatchJob(id)).riderId).toBe(replacement.id);
+  });
+
+  it('ignores stale versions and unpaid, cancelled or still-preparing orders in a batch',async () => {
+    const z = await zone(-18);
+    const r = await z.rider();
+    const ids = [await z.ready(),await z.ready(),await z.ready()];
+    expect((await processDispatchJob(ids[0]!,{riderId:r.id,version:0,size:2})).kind).toBe('CONFLICT');
+    await db.query("UPDATE orders SET payment_status='PENDING' WHERE id=$1",[ids[0]]);
+    await db.query("UPDATE orders SET status='CANCELLED' WHERE id=$1",[ids[1]]);
+    await db.query("UPDATE orders SET status='ACCEPTED' WHERE id=$1",[ids[2]]);
+    await processDispatchBatch(ids);
+    expect((await processDispatchJob(ids[0]!)).kind).toBe('DONE');
+    expect((await db.query('SELECT id FROM offers WHERE order_id=ANY($1::uuid[])',[ids])).rowCount).toBe(0);
   });
 });

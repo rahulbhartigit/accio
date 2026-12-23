@@ -35,6 +35,7 @@ const updateStatusBodySchema = z.object({
 });
 
 export const canonicalOrderResponseSchema = z.object({
+  incentive_points: z.number().int().nonnegative().optional(),
   id: z.string().uuid(),
   status: z.enum(ORDER_STATUSES),
   total: z.number().int().nonnegative(),

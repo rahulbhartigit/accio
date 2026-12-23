@@ -138,6 +138,8 @@ Must include **`id`**, **`status`**, and **`total`** (exact brief requirement).
 - `200`: `{ "rider_id": "uuid", "status": "OK", "online": true, "active_orders_updated": 1 }`
 - Errors: `400`, `401`, `403 FORBIDDEN`.
 
+When READY orders lack supply, authorized order details may include `incentive_points` (1–100 simulated points). Active offer listings retain their exact two-field format. The updated `eta_minutes` includes the shortage delay. Tracking status events can include `reason` (`RIDER_SHORTAGE` or `DISPATCH_CONTENTION`), `shortage_minutes` and `incentive_points`. Order totals are unchanged.
+
 #### `GET /api/riders/:id/offers` (Roles: `rider` own `:id`, `admin`)
 - Returns active (`status = 'CREATED' AND expires_at > NOW()`) offers for rider `:id`.
 - `200`:

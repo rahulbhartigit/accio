@@ -20,6 +20,7 @@ export type EtaPhase =
   | 'CANCELLED';
 
 export interface EtaInput {
+  shortageMinutes?: number;
   status: OrderStatus;
   pickup: LatLng;
   dropoff: LatLng;
@@ -117,7 +118,7 @@ export function computeEta(input: EtaInput): EtaResult {
 
   if (phase === 'AWAITING_RIDER') {
     return {
-      etaMinutes: clampRoundEta(DISPATCH_BUFFER_MIN + restaurantToCustomerMin),
+      etaMinutes: clampRoundEta(DISPATCH_BUFFER_MIN + (input.shortageMinutes ?? 0) + restaurantToCustomerMin),
       phase,
       distanceKm: Math.round(haversineKm(input.pickup, input.dropoff) * 1000) / 1000,
       staleLocation: false,

@@ -26,7 +26,9 @@
     "benchmark:phase7": "sh scripts/benchmark-dispatch.sh phase7",
     "benchmark:bridge": "DOTENV_CONFIG_PATH=/dev/null DATABASE_URL=postgresql://localhost/unused tsx scripts/benchmark-bridge.ts",
     "benchmark:phase8": "sh scripts/benchmark-dispatch.sh phase8",
-    "benchmark:recovery": "sh scripts/benchmark-recovery.sh"
+    "benchmark:recovery": "sh scripts/benchmark-recovery.sh",
+    "benchmark:phase9": "sh scripts/benchmark-dispatch.sh phase9",
+    "benchmark:matching": "sh scripts/benchmark-recovery.sh matching"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.2",

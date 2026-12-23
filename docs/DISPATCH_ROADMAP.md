@@ -1,6 +1,6 @@
 # Dispatch implementation plan, phases 6–10
 
-The original [hackathon roadmap](ROADMAP.md) covers the initial backend. This plan extends that work. Phases 6–8 are implemented. The baseline remains available for evaluation and rollback.
+The original [hackathon roadmap](ROADMAP.md) covers the initial backend. This plan extends that work. Phases 6–9 are implemented. The baseline remains available for evaluation and rollback.
 
 ## Phase 6 — Intelligent allocation
 
@@ -91,9 +91,22 @@ Subscribe before replay. If a supplied SSE cursor is absent, invalid, trimmed or
 
 ## Phase 9 — Advanced matching
 
-1. Add a configurable 250–500 ms batch window for busy periods. Keep low-volume traffic on weighted greedy. Prioritize aging orders and maximize feasible matches before minimizing total cost.
-2. Evaluate min-cost flow with capacity limits and validate the combined itinerary before claiming slots. Retry conflicts with fresh data. Precompute candidates during preparation while keeping actual offers gated on `READY` for evaluation.
-3. Add shortage-aware customer ETAs, escalation and simulated incentives. Test competing orders, insufficient supply and prep prediction errors. Compare tail wait time, pickup time, detours and throughput with Phase 6.
+Implemented in migration 006 and the worker. Run `docker compose up -d --build api worker` for local rollout. See the [Phase 8 comparison](PHASE9_BENCHMARK.md) for normal bursts and a constrained-supply case.
+
+### Matching windows
+
+The default weighted strategy uses worker-local windows. A cold arrival waits 10 ms for a second order. During bursts the window closes at `DISPATCH_BATCH_WINDOW_MS` (250 by default, 250–500 allowed) or when the group fills. Its limit is the smaller of worker concurrency and 32. Each BullMQ job remains active until the group finishes. A singleton uses greedy dispatch. Set `DISPATCH_BATCH_ENABLED=false` to bypass grouping. Concurrency one and `nearest_available` also bypass grouping.
+
+1. Deduplicate order IDs. Preview only paid, due, unassigned READY orders without a live offer. Read fresh positions, previous offers, workload and route estimates with the Phase 7 search and filters.
+2. Build a flow graph with one unit per order and one outlet per free rider slot. Repeated shortest augmenting paths can move an earlier match onto an alternate rider. Maximize the number of matches in the preview graph, then minimize total cost. Costs use the Phase 6 score and priority tiers, prefer complete road estimates, and add 20 units per extra slot. Every full 30 seconds waiting reduces order cost by 100 to favor aging orders under scarcity.
+3. Recheck payment, order version, offer round, load and eligibility during the normal transactional claim. Process different riders concurrently and serialize proposed reservations for each rider. Refresh the search for conflicting or unmatched orders after the first pass. Decisions record `matching`, `batchSize`, `incentivePoints` and the selected score in version 3.
+4. For combined trips keep Phase 7 next-stop limits. Additionally model the proposed pickup first, other uncollected meals oldest first, then remaining deliveries by deadline. Try each insertion position for the new delivery. Reject combinations exceeding the food wait or detour budget. This extra check uses the local distance estimator. The plan is optimal for the initial graph only. Independent workers, changing positions and incompatible trip combinations can change the final matches.
+
+### Preparation and shortage
+
+- Every sweep considers up to 16 paid ACCEPTED orders whose restaurant prep estimate puts them within `DISPATCH_PREP_LOOKAHEAD_MIN` (default 3) of completion, including overdue predictions. Refresh at most every 20 seconds. Warm route estimates and cache a preferred rider for 30 seconds. At READY a valid hint can break close ties (0.005 score units). Early orders can skip preparation entirely. Late orders never reserve on a timer.
+- A supply miss adds one estimated minute and five simulated incentive points. At escalation each miss adds five minutes and 20 points. Cap at 30 minutes and 100 points. Lock contention by itself earns no points or shortage delay. Normal retry deadlines remain authoritative.
+- Persist the delay and ETA, publish status changes through the outbox and use the same delay in SSE snapshots and support ETA responses. Authorized riders see optional points via order details while the offer is active. Acceptance clears the temporary values. The allocation decision retains the quoted points. There is no payout or modification to payment totals.
 
 ## Phase 10 — Operations and scale
 

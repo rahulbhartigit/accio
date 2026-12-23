@@ -8,13 +8,24 @@ compose() { docker compose --env-file /dev/null -p "$project" -f compose.test.ym
 baseline=$(mktemp -d)
 cleanup() { compose down -v; rm -rf "$baseline"; }
 trap cleanup EXIT
-git archive c139f33 | tar -x -C "$baseline"
+ref=c139f33
+prior=phase7
+current=phase8
+fixture=recovery
+if [ "${1:-}" = matching ]; then
+  ref=7b2f853
+  prior=phase8
+  current=phase9
+  fixture=matching
+  export DISPATCH_BATCH_ENABLED=true DISPATCH_STRATEGY=weighted_greedy OSRM_URL=''
+fi
+git archive "$ref" | tar -x -C "$baseline"
 ln -s "$PWD/node_modules" "$baseline/node_modules"
-for phase in phase7 phase8; do
+for phase in "$prior" "$current"; do
   root=$PWD
-  if [ "$phase" = phase7 ]; then root=$baseline; fi
+  if [ "$phase" = "$prior" ]; then root=$baseline; fi
   compose up -d --wait
   (cd "$root" && npm run build && npm run migrate:compiled)
-  node scripts/benchmark-recovery.mjs "$root" "$phase"
+  node "scripts/benchmark-$fixture.mjs" "$root" "$phase"
   compose down -v
 done

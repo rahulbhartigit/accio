@@ -30,6 +30,8 @@ interface OrderTrackRow {
   pickup_lng: number;
   dropoff_lat: number;
   dropoff_lng: number;
+  shortage_minutes: number;
+  prep_eta_minutes: number;
   eta_minutes: number | null;
   accepted_at: Date | null;
   support_alert: boolean;
@@ -75,7 +77,8 @@ export function registerTrackingRoutes(app: FastifyInstance): void {
 
     const loadOrder = () => db.query<OrderTrackRow>(
       `SELECT id, customer_id, assigned_rider_id, status, payment_status, dispatch_state,
-              pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, eta_minutes, accepted_at, version,
+              pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, eta_minutes, accepted_at, version, shortage_minutes,
+              (SELECT prep_eta_minutes FROM restaurants WHERE id=orders.restaurant_id) AS prep_eta_minutes,
               EXISTS(SELECT 1 FROM delivery_alerts WHERE order_id=orders.id AND resolved_at IS NULL) AS support_alert
        FROM orders
        WHERE id = $1`,
@@ -195,7 +198,8 @@ export function registerTrackingRoutes(app: FastifyInstance): void {
           riderLocation: riderPos ? { lat: riderPos.lat, lng: riderPos.lng } : null,
           assignedRiderId: order.assigned_rider_id,
           acceptedAt: order.accepted_at,
-          previousEtaMinutes: order.eta_minutes,
+          prepEtaMinutes: order.prep_eta_minutes,
+          shortageMinutes: order.shortage_minutes, previousEtaMinutes: order.eta_minutes,
         });
         safeWrite(formatSnapshotFrame({
           order_id: order.id,

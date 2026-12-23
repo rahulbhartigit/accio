@@ -43,7 +43,7 @@ async function deliver(row: Entry) {
     version, id, kind, JSON.stringify({ ...payload, event_id: id, version }), STREAM_MAX_LEN, STREAM_TTL_SECONDS);
   // Queue IDs are deterministic. A replay after job completion still has to
   // pass the worker's order, deadline and active-offer checks.
-  if (kind === 'status' && payload.status === 'READY' && payload.dispatch_state === 'SEARCHING') {
+  if (kind === 'status' && payload.status === 'READY' && payload.dispatch_state === 'SEARCHING' && (!payload.reason || payload.reason === 'RIDER_OFFLINE_BEFORE_PICKUP')) {
     await enqueueDispatchOrder(orderId, 'READY', payload.reason ? { attemptKey: 'v' + version } : {});
   }
   if (kind !== 'offer') return;

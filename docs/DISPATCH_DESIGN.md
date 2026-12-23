@@ -12,6 +12,8 @@ Every five seconds by default the worker expires up to 200 overdue offers and ch
 
 ## 2. Candidate Selection & Radius Expansion
 
+[Phase 9 matching](DISPATCH_ROADMAP.md#phase-9--advanced-matching) groups competing jobs per worker. The flow solver proposes rider IDs. Each reservation still goes through the existing transaction and exclusion checks. A failed proposal triggers a fresh search. A shortage or contention status notification cannot enqueue an early READY job.
+
 1. Search within 3, 6, 10 and 15 km by default. Each pair of attempts advances one step, up to the last configured radius.
 2. [Phase 7](DISPATCH_ROADMAP.md#phase-7--geospatial-intelligence) searches overlapping H3 cells or the global GEO index. Redis `GEOSEARCH ... ASC WITHDIST WITHCOORD` returns riders throughout that radius. `ZMSCORE` excludes riders with missing or stale heartbeats. A fixed count before these checks could hide an available rider behind stale or full riders.
 3. The default [weighted strategy](DISPATCH_ROADMAP.md) checks one additional radius for idle alternatives and ranks by idle preference and cost. When configured, OSRM supplies road times before locking. Recheck freshness, workload and combined-trip budgets during selection. The `nearest_available` baseline uses distance order within the current radius. PostgreSQL uses `WITH ORDINALITY` to preserve the chosen ranking. Skip riders at capacity, riders already offered the order this round and rows locked by another transaction.

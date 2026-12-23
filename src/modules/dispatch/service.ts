@@ -1,3 +1,5 @@
+import { matchOrders, type MatchOrder } from './matching.js';
+import { computeEta } from '../locations/eta.js';
 import { checkOfflineAssignments } from './recovery.js';
 import { roadTimes, type RoadTimes } from './routing.js';
 import { redis } from '../../common/redis.js';
@@ -26,7 +28,13 @@ interface OrderDispatchRow {
   status: OrderStatus;
   assigned_rider_id: string | null;
   dispatch_state: DispatchState;
+  payment_status: string;
   ready_at: Date;
+  dropoff_lat: number;
+  dropoff_lng: number;
+  shortage_minutes: number;
+  incentive_points: number;
+  version: number;
   pickup_lat: number;
   pickup_lng: number;
   dispatch_attempts: number;
@@ -49,6 +57,7 @@ const riderStatsSql = `SELECT r.id, r.active_load, r.capacity, r.idle_since,
              SELECT json_agg(json_build_object(
                'lat', CASE WHEN o.status = 'PICKED_UP' THEN o.dropoff_lat ELSE o.pickup_lat END,
                'lng', CASE WHEN o.status = 'PICKED_UP' THEN o.dropoff_lng ELSE o.pickup_lng END,
+               'dropoff', json_build_object('lat',o.dropoff_lat,'lng',o.dropoff_lng),
                'readyMs', CASE WHEN o.status = 'READY' THEN extract(epoch FROM o.ready_at)*1000 END))
              FROM (
                SELECT status, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, ready_at FROM orders
@@ -74,23 +83,8 @@ function pickRadiusKm(attempts: number): number {
   return steps[idx] ?? config.DISPATCH_INITIAL_RADIUS_KM;
 }
 
-export async function processDispatchJob(orderId: string): Promise<{
-  kind: 'DONE' | 'ALREADY_OFFERED' | 'OFFERED' | 'CONTENDED' | 'RETRY';
-  offerId?: string;
-  riderId?: string;
-}> {
-  // Unlocked pre-read just to query Redis GEO (re-verified inside transaction under row lock!)
-  const preRes = await db.query<OrderDispatchRow>(
-    `SELECT id, status, assigned_rider_id, dispatch_state, ready_at, pickup_lat, pickup_lng, dispatch_attempts, dispatch_round
-     FROM orders
-     WHERE id = $1 AND (next_dispatch_at IS NULL OR next_dispatch_at <= clock_timestamp())`,
-    [orderId],
-  );
-  const pre = preRes.rows[0];
-  if (!pre || pre.status !== 'READY' || pre.assigned_rider_id !== null) {
-    return { kind: 'DONE' };
-  }
-
+async function searchRiders(pre: OrderDispatchRow) {
+  const orderId = pre.id;
   const weighted = config.DISPATCH_STRATEGY === 'weighted_greedy';
   const radiusKm = pickRadiusKm(pre.dispatch_attempts);
   const searchKm = weighted ? Math.max(radiusKm, pickRadiusKm(pre.dispatch_attempts + 2)) : radiusKm;
@@ -119,20 +113,128 @@ export async function processDispatchJob(orderId: string): Promise<{
     starts.forEach((start, i) => { if (start) sessions.set(ids[i]!, Number(start)); });
   }
 
+  return { weighted, radiusKm, searchKm, candidates, ids, roads, sessions };
+}
+
+const prepKey = (id: string) => 'dispatch:prep:' + id;
+
+async function preview(order: OrderDispatchRow, now: number): Promise<MatchOrder> {
+  const { ids, candidates, sessions, radiusKm, roads } = await searchRiders(order);
+  const readyMs = order.ready_at.getTime();
+  if (!ids.length) return { id:order.id, readyMs, candidates:[] };
+  const round = order.dispatch_round + Number(order.dispatch_state === 'ESCALATED');
+  const { rows } = await db.query<RiderStats>(riderStatsSql,[ids,order.id,round]);
+  const ranked = rankRiders({lat:order.pickup_lat,lng:order.pickup_lng}, candidates, rows,
+    sessions,radiusKm,now,roads,readyMs,{lat:order.dropoff_lat,lng:order.dropoff_lng});
+  const free = new Map(rows.map(r => [r.id,r.capacity-r.active_load]));
+  const hint = order.status === 'READY' ? await redis.get(prepKey(order.id)) : null;
+  const hasRoad = ranked.some(r => r.source === 'road');
+  return {
+    id:order.id, readyMs,
+    candidates: ranked.map((r,index) => ({
+      id:r.id, slots:free.get(r.id)!,
+      cost: (hasRoad && r.source !== 'road' ? 10 : 0) + r.priority*2 +
+        (r.preferred && r.priority === 0 ? index/ranked.length : r.score) -
+        (hint === r.id ? 0.005 : 0),
+    })),
+  };
+}
+
+// Pre-warm the worker's route cache and record a short-lived preference.
+// The predicted time never grants permission to reserve a rider.
+export async function prepareUpcomingOrders() {
+  if (config.DISPATCH_STRATEGY !== 'weighted_greedy') return;
+  const due = await db.query<OrderDispatchRow>(`WITH upcoming AS (
+    SELECT o.id, o.accepted_at + make_interval(mins=>r.prep_eta_minutes) AS predicted
+    FROM orders o JOIN restaurants r ON r.id=o.restaurant_id
+    WHERE o.status='ACCEPTED' AND o.payment_status='SUCCEEDED'
+      AND o.accepted_at + make_interval(mins=>r.prep_eta_minutes) <= now()+make_interval(mins=>$1)
+      AND (o.prep_checked_at IS NULL OR o.prep_checked_at < now()-interval '20 seconds')
+    ORDER BY o.prep_checked_at NULLS FIRST, predicted LIMIT 16 FOR UPDATE OF o SKIP LOCKED
+  ) UPDATE orders o SET prep_checked_at=now() FROM upcoming u WHERE o.id=u.id
+    RETURNING o.id,o.status,o.pickup_lat,o.pickup_lng,o.dropoff_lat,o.dropoff_lng,
+      o.dispatch_attempts,o.dispatch_state,o.dispatch_round,u.predicted AS ready_at`,
+  [config.DISPATCH_PREP_LOOKAHEAD_MIN]);
+  await Promise.all(due.rows.map(async order => {
+    const best = (await preview(order,Date.now())).candidates[0];
+    if (best) await redis.set(prepKey(order.id),best.id,'EX',30);
+    else await redis.del(prepKey(order.id));
+  }));
+}
+
+export async function processDispatchBatch(orderIds: string[]) {
+  const ids = [...new Set(orderIds)];
+  if (ids.length < 2 || !config.DISPATCH_BATCH_ENABLED || config.DISPATCH_STRATEGY !== 'weighted_greedy') {
+    await Promise.all(ids.map(id => processDispatchJob(id)));
+    return;
+  }
+  const { rows } = await db.query<OrderDispatchRow>(`SELECT o.* FROM orders o
+    WHERE o.id=ANY($1::uuid[]) AND o.status='READY' AND o.payment_status='SUCCEEDED'
+      AND o.assigned_rider_id IS NULL AND (o.next_dispatch_at IS NULL OR o.next_dispatch_at<=now())
+      AND NOT EXISTS (SELECT 1 FROM offers WHERE order_id=o.id AND status='CREATED')
+    ORDER BY o.ready_at,o.id`,[ids]);
+  if (rows.length < 2) {
+    if (rows.length) await processDispatchJob(rows[0]!.id);
+    return;
+  }
+  const now = Date.now();
+  const matches = matchOrders(await Promise.all(rows.map(o => preview(o,now))),now);
+  const chains = new Map<string,Promise<void>>();
+  const retry = new Set<string>();
+  for (const order of rows) {
+    const riderId = matches.get(order.id);
+    if (!riderId) { retry.add(order.id); continue; }
+    // Serialize a rider's proposed slots so each new stop is re-evaluated
+    // against every previously committed reservation in this window.
+    const previous = chains.get(riderId) ?? Promise.resolve();
+    chains.set(riderId, previous.then(async () => {
+      const result = await processDispatchJob(order.id,{riderId,version:order.version,size:rows.length});
+      if (result.kind === 'CONFLICT') retry.add(order.id);
+    }));
+  }
+  await Promise.all(chains.values());
+  // Preserve the priority of matched orders. Then search again for free
+  // slots from rejected combinations, stale plans or newly online riders.
+  for (const order of rows) if (retry.has(order.id)) await processDispatchJob(order.id);
+}
+
+export async function processDispatchJob(orderId: string, plan?: { riderId: string; version: number; size: number }): Promise<{
+  kind: 'DONE' | 'ALREADY_OFFERED' | 'OFFERED' | 'CONTENDED' | 'RETRY' | 'CONFLICT';
+  offerId?: string;
+  riderId?: string;
+}> {
+  // Unlocked pre-read just to query Redis GEO (re-verified inside transaction under row lock!)
+  const preRes = await db.query<OrderDispatchRow>(
+    `SELECT id, status, assigned_rider_id, dispatch_state, payment_status, ready_at, pickup_lat, pickup_lng, dispatch_attempts,
+            dispatch_round, dropoff_lat, dropoff_lng, shortage_minutes, incentive_points, version
+     FROM orders
+     WHERE id = $1 AND (next_dispatch_at IS NULL OR next_dispatch_at <= clock_timestamp())`,
+    [orderId],
+  );
+  const pre = preRes.rows[0];
+  if (!pre || pre.status !== 'READY' || pre.payment_status !== 'SUCCEEDED' || pre.assigned_rider_id !== null) {
+    return { kind: 'DONE' };
+  }
+
+  const { weighted, radiusKm, searchKm, candidates, ids, roads, sessions } = await searchRiders(pre);
+
+  const hint = weighted && !plan ? await redis.get(prepKey(orderId)) : null;
   // Lock the order first, then claim at most one rider in strategy order.
   const outcome = await withTransaction(async (tx) => {
     const orderRes = await tx.query<OrderDispatchRow>(
-      `SELECT id, status, assigned_rider_id, dispatch_state, ready_at, pickup_lat, pickup_lng, dispatch_attempts, dispatch_round
+      `SELECT id, status, assigned_rider_id, dispatch_state, payment_status, ready_at, pickup_lat, pickup_lng, dispatch_attempts,
+            dispatch_round, dropoff_lat, dropoff_lng, shortage_minutes, incentive_points, version
        FROM orders
        WHERE id = $1 AND (next_dispatch_at IS NULL OR next_dispatch_at <= clock_timestamp())
        FOR UPDATE`,
       [orderId],
     );
     const order = orderRes.rows[0];
-    if (!order || order.status !== 'READY' || order.assigned_rider_id !== null) {
+    if (!order || order.status !== 'READY' || order.payment_status !== 'SUCCEEDED' || order.assigned_rider_id !== null) {
       return { kind: 'DONE' as const };
     }
 
+    if (plan && order.version !== plan.version) return { kind: 'CONFLICT' as const };
     const activeOfferRes = await tx.query<{ id: string }>(
       `SELECT id FROM offers WHERE order_id = $1 AND status = 'CREATED'`,
       [orderId],
@@ -154,6 +256,7 @@ export async function processDispatchJob(orderId: string): Promise<{
           WHERE f.order_id = $2 AND f.rider_id = r.id AND f.attempt_round = $3
         )`;
     let ranked: ReturnType<typeof rankRiders> = [];
+    let eligibleCount = ids.length;
     if (weighted && ids.length) {
       // One snapshot for all candidates. Score before locking any rider.
       const stats = await tx.query<RiderStats>(
@@ -161,7 +264,16 @@ export async function processDispatchJob(orderId: string): Promise<{
         [ids, orderId, round],
       );
       ranked = rankRiders({ lat: order.pickup_lat, lng: order.pickup_lng }, candidates, stats.rows, sessions, radiusKm,
-        Date.now(), roads, order.ready_at?.getTime());
+        Date.now(), roads, order.ready_at?.getTime(), {lat: order.dropoff_lat, lng: order.dropoff_lng});
+      // A forecast can only break close ties within the same live tier.
+      const best = ranked[0];
+      const warmed = ranked.find(r => r.id === hint);
+      if (warmed && best && warmed.priority === best.priority && warmed.source === best.source &&
+          !(best.preferred && best.priority === 0) && warmed.score <= best.score + 0.005) {
+        ranked = [warmed, ...ranked.filter(r => r !== warmed)];
+      }
+      eligibleCount = ranked.length;
+      if (plan) ranked = ranked.filter(r => r.id === plan.riderId);
     }
     const candidateIds = weighted ? ranked.map(r => r.id) : ids;
     const params = [candidateIds, orderId, round, weighted ? ranked.map(r => r.load) : null];
@@ -174,25 +286,40 @@ export async function processDispatchJob(orderId: string): Promise<{
     const chosen = candidates.find((candidate) => candidate.riderId === claimed.rows[0]?.id);
 
     if (!chosen) {
+      if (plan) return { kind: 'CONFLICT' as const };
       const nextAttempts = order.dispatch_attempts + 1;
       const escalate = nextAttempts >= config.DISPATCH_MAX_ATTEMPTS;
       // A normal read can see eligible rows skipped by the locking query. Only
       // those warrant a fast retry. Count every miss so lock waits are bounded.
-      const contended = !escalate && candidateIds.length > 0 &&
+      const locked = candidateIds.length > 0 &&
         (await tx.query(`SELECT 1 ${eligibility} LIMIT 1`, params)).rowCount === 1;
+      const contended = locked && !escalate;
       const nextState: DispatchState = escalate ? 'ESCALATED' : 'SEARCHING';
       const delayMs = escalate ? 30_000 : contended ? 300
         : Math.min(config.DISPATCH_RETRY_BASE_MS * (2 ** (nextAttempts - 1)), 15_000);
+      // Lock contention alone is not evidence of a supply shortage.
+      const shortage = locked ? order.shortage_minutes : Math.min(30, order.shortage_minutes + (escalate ? 5 : 1));
+      const points = locked ? order.incentive_points : Math.min(100, order.incentive_points + (escalate ? 20 : 5));
+      const eta = computeEta({
+        status:'READY', pickup:{lat:order.pickup_lat,lng:order.pickup_lng},
+        dropoff:{lat:order.dropoff_lat,lng:order.dropoff_lng}, shortageMinutes:shortage,
+      }).etaMinutes;
       const retry = await tx.query<{ version: number }>(
         `UPDATE orders
-         SET dispatch_attempts = $2,
+         SET dispatch_attempts = $2, shortage_minutes=$5, incentive_points=$6, eta_minutes=$7,
              dispatch_state = $3::dispatch_state,
              next_dispatch_at = clock_timestamp() + $4::int * INTERVAL '1 millisecond',
              version = version + 1,
              updated_at = NOW()
          WHERE id = $1 RETURNING version`,
-        [orderId, nextAttempts, nextState, delayMs],
+        [orderId, nextAttempts, nextState, delayMs, shortage, points, eta],
       );
+      if (shortage !== order.shortage_minutes || nextState !== order.dispatch_state) {
+        await stageEvent(tx,orderId,'status',{
+          status:'READY', from_status:'READY', reason:locked ? 'DISPATCH_CONTENTION' : 'RIDER_SHORTAGE', dispatch_state:nextState,
+          rider_id:null, eta_minutes:eta, shortage_minutes:shortage, incentive_points:points,
+        });
+      }
       return {
         kind: contended ? 'CONTENDED' as const : 'RETRY' as const,
         version: retry.rows[0]!.version, delayMs,
@@ -201,8 +328,10 @@ export async function processDispatchJob(orderId: string): Promise<{
 
     const selected = ranked.find(r => r.id === chosen.riderId);
     const decision = {
-      strategy: config.DISPATCH_STRATEGY, version: 2, radiusKm, searchKm,
-      candidateCount: candidateIds.length, distanceKm: chosen.distanceKm,
+      strategy: config.DISPATCH_STRATEGY, version: 3,
+      matching: plan ? 'min_cost_flow' : 'greedy', batchSize: plan?.size ?? 1,
+      incentivePoints: order.incentive_points, radiusKm, searchKm,
+      candidateCount: eligibleCount, distanceKm: chosen.distanceKm,
       reservedLoadBefore: claimed.rows[0]!.active_load, capacity: claimed.rows[0]!.capacity,
       ...(selected && { selected, weights: dispatchWeights() }),
     };
@@ -245,6 +374,7 @@ export async function processDispatchJob(orderId: string): Promise<{
   }
 
   if (outcome.kind === 'CONTENDED' || outcome.kind === 'RETRY') {
+    await notifyCommitted(orderId);
     await enqueueDispatchOrder(orderId, outcome.kind, {
       attemptKey: `v${outcome.version}`,
       delayMs: outcome.delayMs,
@@ -296,7 +426,7 @@ export async function acceptOffer(riderId: string, offerId: string): Promise<{
       dispatch_attempts: number;
       eta_minutes: number | null;
     }>(
-      `SELECT id, status, assigned_rider_id, dispatch_state, dispatch_attempts, eta_minutes
+      `SELECT id, status, assigned_rider_id, dispatch_state, dispatch_attempts, CASE WHEN shortage_minutes>0 THEN NULL ELSE eta_minutes END AS eta_minutes
        FROM orders
        WHERE id = $1
        FOR UPDATE`,
@@ -366,7 +496,8 @@ export async function acceptOffer(riderId: string, offerId: string): Promise<{
     // A valid acceptance keeps the reservation made at offer creation.
     await tx.query(
       `UPDATE orders
-       SET assigned_rider_id = $2,
+       SET assigned_rider_id = $2, shortage_minutes=0, incentive_points=0,
+           eta_minutes=CASE WHEN shortage_minutes>0 THEN NULL ELSE eta_minutes END,
            dispatch_state = 'ASSIGNED',
            assigned_at = clock_timestamp(),
            version = version + 1,
@@ -595,6 +726,7 @@ export async function runSweeperTick(): Promise<{
   });
 
   await pruneExpiredIdempotencyKeys();
+  await prepareUpcomingOrders();
 
   // 4) Prune old history roughly every 120 ticks (~10 min at 5s interval)
   if (sweepTickCount % 120 === 0) {

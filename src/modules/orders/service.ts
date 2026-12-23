@@ -23,6 +23,7 @@ export interface CreateOrderInput {
 }
 
 export interface CanonicalOrder {
+  incentive_points?: number;
   id: string;
   status: OrderStatus;
   total: number;
@@ -42,6 +43,7 @@ export interface CanonicalOrder {
 }
 
 interface OrderRow {
+  incentive_points: number;
   id: string;
   customer_id: string;
   restaurant_id: string;
@@ -81,6 +83,7 @@ export function hashOrderRequest(body: unknown): string {
 
 function toCanonicalOrder(row: OrderRow, items: OrderItemInput[]): CanonicalOrder {
   return {
+    ...(row.status === 'READY' && row.incentive_points > 0 ? { incentive_points: row.incentive_points } : {}),
     id: row.id,
     status: row.status,
     total: row.total,

@@ -16,6 +16,7 @@ export interface Options {
   webhookSecret: string;
   databaseUrl?: string;
   seed?: number;
+  burstSize?: number;
 }
 
 const point = z.object({ lat: z.number(), lng: z.number() });
@@ -237,7 +238,8 @@ export async function runSimulation(args: Options) {
       jobs.push(periodic(stop.signal, 2000, 0, () => database.sample().catch((error) => failures.record('database', error))));
     }
     await Promise.all(Array.from({ length: args.orders }, async (_, index) => {
-      await sleep(index * args.durationSec * 1000 / args.orders);
+      const burstSize = args.burstSize ?? 1;
+      await sleep(Math.floor(index / burstSize) * burstSize * args.durationSec * 1000 / args.orders);
       await place(index);
     }));
     const deadline = Date.now() + args.drainSec * 1000;

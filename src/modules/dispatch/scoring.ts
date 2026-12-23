@@ -1,3 +1,4 @@
+import { feasibleTrip, type Stop } from './itinerary.js';
 import { routePoint, type RoadTimes } from './routing.js';
 import { config } from '../../common/config.js';
 import type { LatLng } from '../../common/types.js';
@@ -11,7 +12,7 @@ export interface RiderStats {
   idle_since: Date;
   accepted: number;
   outcomes: number;
-  stops: (LatLng & { readyMs?: number | null })[] | null;
+  stops: Stop[] | null;
 }
 
 export function dispatchWeights() {
@@ -36,6 +37,7 @@ export function rankRiders(
   now = Date.now(),
   roads = new Map<string, RoadTimes>(),
   readyMs = now,
+  dropoff?: LatLng,
 ) {
   const byId = new Map(stats.map(row => [row.id, row]));
   const weights = dispatchWeights();
@@ -72,6 +74,7 @@ export function rankRiders(
       if (stop.readyMs != null) foodWait = Math.max(foodWait, (now - stop.readyMs) / 60_000 + arrival);
     }
     if (!idle && (detour > config.DISPATCH_MAX_DETOUR_MIN || foodWait > config.DISPATCH_MAX_FOOD_WAIT_MIN)) continue;
+    if (!idle && dropoff && !feasibleTrip(rider,pickup,dropoff,row.stops ?? [],now)) continue;
     const factors = {
       eta: clamp(eta / 15), load: row.active_load / row.capacity,
       detour: clamp(detour / 5), idle: 1 - clamp(idleMinutes / 15),

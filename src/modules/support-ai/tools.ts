@@ -25,6 +25,7 @@ interface OrderFullRow {
   pickup_lng: number;
   dropoff_lat: number;
   dropoff_lng: number;
+  shortage_minutes: number;
   eta_minutes: number | null;
   created_at: Date;
   updated_at: Date;
@@ -95,7 +96,7 @@ async function riderLocationAndEta(order: OrderFullRow) {
     assignedRiderId: order.assigned_rider_id,
     prepEtaMinutes: order.prep_eta_minutes,
     acceptedAt: order.accepted_at,
-    previousEtaMinutes: order.eta_minutes,
+    shortageMinutes: order.shortage_minutes, previousEtaMinutes: order.eta_minutes,
   });
 
   return {
