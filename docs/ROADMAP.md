@@ -2,6 +2,8 @@
 
 For the follow-up work, see the [Phase 6–10 dispatch plan](DISPATCH_ROADMAP.md), [strategy benchmark](DISPATCH_BENCHMARK.md), [Phase 7 comparison](PHASE7_BENCHMARK.md) and [Phase 8 recovery results](PHASE8_BENCHMARK.md). The [Phase 9 comparison](PHASE9_BENCHMARK.md) covers batch dispatch.
 
+Phase 10 adds [dispatch operations and queue partitioning](DISPATCH_ROADMAP.md#implementation-and-rollout) with a [Phase 9 comparison](PHASE10_BENCHMARK.md).
+
 Deadline: **5 days**. Realistic solo-dev budget: **~24 focused hours** (~4.5–5 hrs/day), with buffer on Day 5 for live testing and walkthrough prep.
 
 **Target milestone:** Deployed, HTTPS walking skeleton live on AWS EC2 within the **first ~15% (~3.5 hrs, end of Day 1 morning/mid)**.

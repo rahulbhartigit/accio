@@ -292,3 +292,7 @@ Index: `idx_delay_class_order ON delay_classifications (order_id, created_at DES
 | No replayed payment webhook | Insert into `payment_events` inside tx (`ON CONFLICT DO NOTHING`) | `PRIMARY KEY (event_id)` |
 | No re-offering same rider in same wave | Candidate filter against existing `offers` | `uq_offers_order_rider_round` |
 | No accept before payment | Service checks `payment_status === 'SUCCEEDED'` inside tx | Checked under `orders` row lock |
+
+### Dispatch operations
+
+Version 4 of `offers.allocation_decision` adds the deployment city and zero-based pickup queue partition to the previous scoring and matching fields. Earlier rows remain readable. Operations calculations reuse existing tables. Redis stores response counters in `ops:gps:<city>` and recent violation counts in `ops:incidents:<city>`. Neither is a durable audit trail.

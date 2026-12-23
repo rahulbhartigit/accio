@@ -20,7 +20,8 @@ node -e 'require("node:net").createServer().listen(Number(process.env.PORT), "12
 export GPS_MAX_SPEED_KMH=3000 H3_ENABLED=true OSRM_URL=''
 runs="nearest_available weighted_greedy"
 burst=1
-if [ "${1:-}" = phase7 ] || [ "${1:-}" = phase8 ] || [ "${1:-}" = phase9 ]; then
+riders=100
+if [ "${1:-}" = phase7 ] || [ "${1:-}" = phase8 ] || [ "${1:-}" = phase9 ] || [ "${1:-}" = phase10 ]; then
   runs="phase6 phase7"
   ref=c20f665
   if [ "$1" = phase8 ]; then runs="phase7-base phase8"; ref=c139f33; fi
@@ -28,6 +29,14 @@ if [ "${1:-}" = phase7 ] || [ "${1:-}" = phase8 ] || [ "${1:-}" = phase9 ]; then
     runs="phase8-base phase9"
     ref=7b2f853
     burst=${BENCH_BURST_SIZE:-8}
+    export DISPATCH_BATCH_ENABLED=true DISPATCH_BATCH_WINDOW_MS=250 DISPATCH_WORKER_CONCURRENCY=8
+  fi
+  if [ "$1" = phase10 ]; then
+    runs="phase9-base phase10"
+    ref=a8d89e1
+    burst=8
+    riders=200
+    export H3_CITY=default DISPATCH_ZONES=2 DISPATCH_WORKER_ZONE=-1
     export DISPATCH_BATCH_ENABLED=true DISPATCH_BATCH_WINDOW_MS=250 DISPATCH_WORKER_CONCURRENCY=8
   fi
   baseline=$(mktemp -d)
@@ -40,8 +49,8 @@ for strategy in $runs; do
   build=dist
   case "$strategy" in
     phase6) build="$baseline/dist"; export DISPATCH_STRATEGY=weighted_greedy ;;
-    phase7-base|phase7|phase8-base|phase8|phase9)
-      if [ "$strategy" = phase7-base ] || [ "$strategy" = phase8-base ]; then build="$baseline/dist"; fi
+    phase7-base|phase7|phase8-base|phase8|phase9|phase9-base|phase10)
+      if [ "$strategy" = phase7-base ] || [ "$strategy" = phase8-base ] || [ "$strategy" = phase9-base ]; then build="$baseline/dist"; fi
       export DISPATCH_STRATEGY=weighted_greedy OSRM_URL=http://127.0.0.1:33457
       node scripts/road-fixture.mjs & fixture=$! ;;
     *) export DISPATCH_STRATEGY=$strategy ;;
@@ -63,7 +72,7 @@ for strategy in $runs; do
   fi
   curl -fsS "$base/ready" >/dev/null
   node dist/scripts/simulator.js --base-url "$base" --seed 42 --burst-size "$burst" --orders "${BENCH_ORDERS:-300}" \
-    --riders 100 --duration-sec "${BENCH_DURATION_SEC:-120}" --verify-db
+    --riders "$riders" --duration-sec "${BENCH_DURATION_SEC:-120}" --verify-db
   compose exec -T postgres-test psql -U tomato -d tomato_test -v ON_ERROR_STOP=1 <<'SQL'
 SELECT allocation_decision->>'strategy' AS strategy, count(*) AS offers,
   count(*) FILTER (WHERE allocation_decision#>>'{selected,source}'='road') AS routed,
@@ -80,7 +89,11 @@ SELECT allocation_decision->>'strategy' AS strategy, count(*) AS offers,
   round(avg(extract(epoch FROM delivered_at-ready_at)) FILTER (WHERE offers.status='ACCEPTED'),3) AS mean_delivery_seconds
 FROM offers JOIN orders ON orders.id=offers.order_id GROUP BY 1;
 SQL
-  if [ "$strategy" = phase8 ] || [ "$strategy" = phase9 ] || [ "$strategy" = phase8-base ]; then
+  if [ "$strategy" = phase10 ]; then
+    compose exec -T postgres-test psql -U tomato -d tomato_test -v ON_ERROR_STOP=1 -c "
+      SELECT allocation_decision->>'zone' AS zone,count(*) AS offers FROM offers GROUP BY 1"
+  fi
+  if [ "$strategy" = phase10 ] || [ "$strategy" = phase9-base ] || [ "$strategy" = phase8 ] || [ "$strategy" = phase9 ] || [ "$strategy" = phase8-base ]; then
     compose exec -T postgres-test psql -U tomato -d tomato_test -v ON_ERROR_STOP=1 -c "
       SELECT count(*) AS events, count(*) FILTER (WHERE published_at IS NULL) AS pending,
       count(*) FILTER (WHERE attempts>1) AS retried,

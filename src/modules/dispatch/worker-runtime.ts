@@ -1,9 +1,9 @@
+import { allZones, queueName } from './partitions.js';
 import { createWindow } from './window.js';
 import { Worker } from 'bullmq';
 import { config } from '../../common/config.js';
 import { getBullMqConnectionOptions } from '../../common/redis.js';
 import {
-  DISPATCH_QUEUE_NAME,
   OFFER_TIMEOUT_QUEUE_NAME,
   type DispatchJobData,
   type OfferTimeoutJobData,
@@ -23,17 +23,18 @@ export function startDispatchWorkers(options?: {
   const enableSweeper = options?.enableSweeper ?? true;
   const sweeperIntervalMs = options?.sweeperIntervalMs ?? config.SWEEPER_INTERVAL_MS;
 
-  const batches = createWindow(processDispatchBatch,concurrency);
-  const dispatchWorker = new Worker<DispatchJobData>(
-    DISPATCH_QUEUE_NAME,
-    async (job) => {
-      await batches.submit(job.data.orderId);
-    },
-    {
-      connection: getBullMqConnectionOptions(),
-      concurrency,
-    },
-  );
+  const zones = config.DISPATCH_WORKER_ZONE < 0 ? allZones() : [config.DISPATCH_WORKER_ZONE];
+  const dispatch = zones.map((zone,index) => {
+    const slots = Math.max(1,Math.floor(concurrency/zones.length)+Number(index < concurrency%zones.length));
+    const batches = createWindow(processDispatchBatch,slots);
+    const worker = new Worker<DispatchJobData>(queueName(zone),
+      job => batches.submit(job.data.orderId),
+      {connection:getBullMqConnectionOptions(),concurrency:slots});
+    worker.on('failed',(job,err) => {
+      console.error('dispatch-order job failed',{zone,jobId:job?.id,orderId:job?.data.orderId,err:err.message});
+    });
+    return {worker,batches};
+  });
 
   const timeoutWorker = new Worker<OfferTimeoutJobData>(
     OFFER_TIMEOUT_QUEUE_NAME,
@@ -46,9 +47,6 @@ export function startDispatchWorkers(options?: {
     },
   );
 
-  dispatchWorker.on('failed', (job, err) => {
-    console.error('dispatch-order job failed', { jobId: job?.id, orderId: job?.data?.orderId, err: err.message });
-  });
   timeoutWorker.on('failed', (job, err) => {
     console.error('offer-timeout job failed', { jobId: job?.id, offerId: job?.data?.offerId, err: err.message });
   });
@@ -74,8 +72,8 @@ export function startDispatchWorkers(options?: {
         clearInterval(sweepTimer);
         sweepTimer = null;
       }
-      batches.flush();
-      await Promise.allSettled([dispatchWorker.close(), timeoutWorker.close()]);
+      for (const {batches} of dispatch) batches.flush();
+      await Promise.allSettled([...dispatch.map(({worker}) => worker.close()), timeoutWorker.close()]);
     },
   };
 }

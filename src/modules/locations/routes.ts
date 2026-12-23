@@ -1,3 +1,5 @@
+import { gpsKey } from '../operations/health.js';
+import { redis } from '../../common/redis.js';
 import type { FastifyInstance } from 'fastify';
 import { type ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
@@ -41,6 +43,11 @@ export function registerLocationRoutes(app: FastifyInstance): void {
 
   typed.post('/api/riders/:id/location', {
     preHandler: [authenticate],
+    onResponse: async (_request,reply) => {
+      if (reply.statusCode !== 200 && reply.statusCode !== 400) return;
+      await redis.hincrby(gpsKey(),reply.statusCode === 200 ? 'accepted' : 'rejected',1)
+        .catch(error => app.log.warn({err:error},'GPS counter unavailable'));
+    },
     config: {
       rateLimit: {
         max: config.RATE_LIMIT_LOCATION_PER_MIN,

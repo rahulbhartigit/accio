@@ -1,3 +1,6 @@
+import { checkInvariants, gpsKey } from '../../src/modules/operations/health.js';
+import { enqueueDispatchOrder } from '../../src/modules/dispatch/queues.js';
+import { zoneFor, queueName } from '../../src/modules/dispatch/partitions.js';
 import type { PoolClient } from 'pg';
 import { withTransaction } from '../../src/common/db.js';
 import { checkAssignment } from '../../src/modules/dispatch/recovery.js';
@@ -923,5 +926,130 @@ describe('G1 Dispatch correctness & race tests', () => {
     await processDispatchBatch(ids);
     expect((await processDispatchJob(ids[0]!)).kind).toBe('DONE');
     expect((await db.query('SELECT id FROM offers WHERE order_id=ANY($1::uuid[])',[ids])).rowCount).toBe(0);
+  });
+
+  describe('Phase 10 operations', () => {
+    const pickup = [28.612340674159416,77.21062760801424] as const;
+    const adjacent = [28.613994886906585,77.20776808826099] as const;
+    async function setup() {
+      const original = {...config};
+      config.H3_CITY = 'ops'+randomBytes(5).toString('hex');
+      config.DISPATCH_ZONES = 2;
+      onTestFinished(async () => {
+        await redis.del(gpsKey(),'ops:incidents:'+config.H3_CITY);
+        Object.assign(config,original);
+      });
+      const customer = await seedActor('customer',...pickup);
+      const rest = await seedActor('restaurant',...pickup);
+      const rider = await seedActor('rider',...adjacent,1);
+      const admin = await issueToken({id:randomUUID(),role:'admin'});
+      const ready = () => seedReadyOrder(customer.id,rest.id,...pickup);
+      const read = (url='/api/admin/operations', token=admin) =>
+        app.inject({url,headers:{authorization:'Bearer '+token}});
+      return {customer,rest,rider,read,ready};
+    }
+
+    it('keeps a single default queue and maps adjacent pickups to different partitions', () => {
+      expect(queueName(0)).toBe('dispatch-order');
+      const prior = config.DISPATCH_ZONES;
+      onTestFinished(() => {config.DISPATCH_ZONES=prior;});
+      config.DISPATCH_ZONES=2;
+      expect([zoneFor(...pickup),zoneFor(...adjacent)]).toEqual([0,1]);
+      expect(queueName(1)).toBe('dispatch-order-default-1');
+    });
+
+    it('isolates the backlog, recovers across an H3 boundary and redacts decisions',async () => {
+      const {customer,rider,ready,read} = await setup();
+      const id = await ready();
+      const url = '/api/admin/orders/'+id+'/decisions';
+      const shell = await app.inject('/ops');
+      expect(shell.headers['content-security-policy']).toContain("default-src 'none'");
+      expect(shell.body).not.toContain(id);
+      for (const path of ['/api/admin/operations',url]) {
+        expect((await app.inject(path)).statusCode).toBe(401);
+        for (const token of [customer.token,rider.token]) expect((await read(path,token)).statusCode).toBe(403);
+      }
+      config.DISPATCH_WORKER_ZONE=1;
+      const workers=[startDispatchWorkers({enableSweeper:false})];
+      try {
+        await enqueueDispatchOrder(id,'READY');
+        const before=await read();
+        expect(before.statusCode,before.body).toBe(200);
+        expect(before.headers['cache-control']).toBe('no-store');
+        expect(before.json().queues).toMatchObject([{zone:0,waiting:1},{zone:1,waiting:0}]);
+        expect(before.body).not.toContain(rider.id);
+        expect(before.json().cells).toEqual(expect.arrayContaining([
+          expect.objectContaining({cell:'883da11429fffff',waiting:expect.any(Number)}),
+          expect.objectContaining({cell:'883da11463fffff',available:expect.any(Number)}),
+        ]));
+        expect((await read(url)).json()).toEqual([]);
+        config.DISPATCH_WORKER_ZONE=0;
+        workers.push(startDispatchWorkers({enableSweeper:false}));
+        await enqueueDispatchOrder(id,'SWEEP',{attemptKey:2});
+        await vi.waitFor(async () => {
+          expect((await read(url)).json()).toMatchObject([{status:'CREATED',
+            decision:{zone:0,city:config.H3_CITY,version:4,selected:{score:expect.any(Number)}}}]);
+        },{timeout:4000});
+        const response = await read(url);
+        expect(response.body).not.toContain(rider.id);
+        const offer = response.json()[0].id;
+        expect((await db.query('SELECT rider_id FROM offers WHERE id=$1',[offer])).rows[0].rider_id).toBe(rider.id);
+        await acceptOffer(rider.id,offer);
+        const after = (await read()).json();
+        expect(after.assignment_seconds.at(-1).count).toBe(before.json().assignment_seconds.at(-1).count+1);
+        expect(after.waiting).toBe(before.json().waiting-1);
+        expect(after.fairness).toBeGreaterThan(0);
+        expect(after.fairness).toBeLessThanOrEqual(1);
+        expect((await read(url)).json()).toHaveLength(1);
+      } finally {
+        await Promise.all(workers.map(w=>w.close()));
+      }
+    });
+
+    it('counts rejected sequence replays and removes stale supply',async () => {
+      const {rider,read}=await setup();
+      const ping=()=>app.inject({method:'POST',url:'/api/riders/'+rider.id+'/location',
+        headers:{authorization:'Bearer '+rider.token},payload:{lat:adjacent[0],lng:adjacent[1],sequence:101}});
+      expect((await ping()).statusCode).toBe(200);
+      expect((await ping()).statusCode).toBe(400);
+      await vi.waitFor(async ()=>expect((await read()).json().gps).toEqual({accepted:1,rejected:1}));
+      const online=(await read()).json().online;
+      await redis.zadd(REDIS_KEYS.ridersLastSeen,Date.now()-90000,rider.id);
+      expect((await read()).json().online).toBe(online-1);
+    });
+
+    it('detects an outstanding reservation on an already assigned order and counts pending events',async () => {
+      const {ready,rider,read}=await setup();
+      const id=await ready();
+      const before=(await read()).json();
+      await db.query("UPDATE orders SET assigned_rider_id=$1,assigned_at=now() WHERE id=$2",[rider.id,id]);
+      await db.query(`INSERT INTO offers(order_id,rider_id,status,attempt_round,distance_km,expires_at)
+        VALUES($1,$2,'CREATED',1,1,now()+interval '30 seconds')`,[id,rider.id]);
+      await withTransaction(tx => stageEvent(tx,id,'status',{status:'READY'}));
+      const snapshot=(await read()).json();
+      expect(snapshot.alerts).toContainEqual({code:'duplicates',count:before.invariants.duplicates+1});
+      expect(snapshot.outbox.pending).toBe(before.outbox.pending+1);
+      expect(snapshot.outbox.lag_seconds).toBeGreaterThanOrEqual(0);
+      await db.query("UPDATE offers SET status='CANCELLED' WHERE order_id=$1",[id]);
+      await db.query("UPDATE orders SET assigned_rider_id=NULL,assigned_at=NULL WHERE id=$1",[id]);
+      expect((await read()).json().invariants).toEqual(before.invariants);
+    });
+
+    it('alerts on excess commitments even when the stored load is zero',async () => {
+      const {rider,ready,read}=await setup();
+      const ids=[await ready(),await ready()];
+      const before=(await read()).json().invariants;
+      await db.query(`INSERT INTO offers(order_id,rider_id,status,attempt_round,distance_km,expires_at)
+        SELECT id,$1,'CREATED',1,1,now()+interval '1 minute' FROM orders WHERE id=ANY($2::uuid[])`,[rider.id,ids]);
+      const log=vi.spyOn(console,'error').mockImplementation(()=>{});
+      try {
+        await checkInvariants();
+        expect(log).toHaveBeenCalledWith('Critical dispatch invariant violation',expect.arrayContaining([
+          {code:'over_capacity',count:before.over_capacity+1},{code:'load_drift',count:before.load_drift+1}]));
+        expect(await redis.xlen('ops:incidents:'+config.H3_CITY)).toBe(1);
+        await db.query("UPDATE offers SET status='CANCELLED' WHERE order_id=ANY($1::uuid[])",[ids]);
+        expect((await read()).json().invariants).toEqual(before);
+      } finally { log.mockRestore(); }
+    });
   });
 });

@@ -1,3 +1,4 @@
+import { registerOperationsRoutes } from './modules/operations/routes.js';
 import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
@@ -94,6 +95,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   registerDispatchRoutes(app);
   registerTrackingRoutes(app);
   registerSupportRoutes(app);
+  registerOperationsRoutes(app);
   registerEvalRoutes(app);
 
   app.addHook('onClose', async () => {

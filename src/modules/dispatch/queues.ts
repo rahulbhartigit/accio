@@ -1,3 +1,6 @@
+import { queueName, zoneFor } from './partitions.js';
+import { db } from '../../common/db.js';
+import { config } from '../../common/config.js';
 import { Queue } from 'bullmq';
 import { getBullMqConnectionOptions } from '../../common/redis.js';
 
@@ -16,12 +19,14 @@ export interface OfferTimeoutJobData {
   orderId: string;
 }
 
-let dispatchQueueInstance: Queue<DispatchJobData> | null = null;
+const dispatchQueues = new Map<string, Queue<DispatchJobData>>();
 let offerTimeoutQueueInstance: Queue<OfferTimeoutJobData> | null = null;
 
-export function getDispatchQueue(): Queue<DispatchJobData> {
+export function getDispatchQueue(zone=0): Queue<DispatchJobData> {
+  const name = queueName(zone);
+  let dispatchQueueInstance = dispatchQueues.get(name);
   if (!dispatchQueueInstance) {
-    dispatchQueueInstance = new Queue<DispatchJobData>(DISPATCH_QUEUE_NAME, {
+    dispatchQueueInstance = new Queue<DispatchJobData>(name, {
       connection: getBullMqConnectionOptions(),
       defaultJobOptions: {
         attempts: 3,
@@ -32,6 +37,7 @@ export function getDispatchQueue(): Queue<DispatchJobData> {
         removeOnFail: true,
       },
     });
+    dispatchQueues.set(name,dispatchQueueInstance);
   }
   return dispatchQueueInstance;
 }
@@ -56,7 +62,13 @@ export async function enqueueDispatchOrder(
   reason: DispatchReason,
   options?: { attemptKey?: string | number; delayMs?: number },
 ): Promise<void> {
-  const queue = getDispatchQueue();
+  let zone = 0;
+  if (config.DISPATCH_ZONES > 1) {
+    const order = (await db.query('SELECT pickup_lat,pickup_lng FROM orders WHERE id=$1',[orderId])).rows[0];
+    if (!order) return;
+    zone = zoneFor(order.pickup_lat,order.pickup_lng);
+  }
+  const queue = getDispatchQueue(zone);
   const jobId = options?.attemptKey !== undefined
     ? `dispatch-${orderId}-att-${options.attemptKey}`
     : `dispatch-${orderId}`;
@@ -100,11 +112,8 @@ export async function cancelOfferTimeoutBestEffort(offerId: string): Promise<voi
 
 export async function closeDispatchQueues(): Promise<void> {
   const tasks: Array<Promise<void>> = [];
-  if (dispatchQueueInstance) {
-    const q = dispatchQueueInstance;
-    dispatchQueueInstance = null;
-    tasks.push(q.close());
-  }
+  for (const queue of dispatchQueues.values()) tasks.push(queue.close());
+  dispatchQueues.clear();
   if (offerTimeoutQueueInstance) {
     const q = offerTimeoutQueueInstance;
     offerTimeoutQueueInstance = null;

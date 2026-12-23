@@ -1,3 +1,5 @@
+import { checkInvariants } from '../operations/health.js';
+import { zoneFor } from './partitions.js';
 import { matchOrders, type MatchOrder } from './matching.js';
 import { computeEta } from '../locations/eta.js';
 import { checkOfflineAssignments } from './recovery.js';
@@ -328,7 +330,8 @@ export async function processDispatchJob(orderId: string, plan?: { riderId: stri
 
     const selected = ranked.find(r => r.id === chosen.riderId);
     const decision = {
-      strategy: config.DISPATCH_STRATEGY, version: 3,
+      strategy: config.DISPATCH_STRATEGY, version: 4,
+      city: config.H3_CITY, zone: zoneFor(order.pickup_lat,order.pickup_lng),
       matching: plan ? 'min_cost_flow' : 'greedy', batchSize: plan?.size ?? 1,
       incentivePoints: order.incentive_points, radiusKm, searchKm,
       candidateCount: eligibleCount, distanceKm: chosen.distanceKm,
@@ -727,6 +730,7 @@ export async function runSweeperTick(): Promise<{
 
   await pruneExpiredIdempotencyKeys();
   await prepareUpcomingOrders();
+  await checkInvariants().catch(error => console.error('Dispatch invariant check failed',error));
 
   // 4) Prune old history roughly every 120 ticks (~10 min at 5s interval)
   if (sweepTickCount % 120 === 0) {

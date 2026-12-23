@@ -37,6 +37,8 @@ const envSchema = z.object({
   DISPATCH_PREP_LOOKAHEAD_MIN: z.coerce.number().int().min(1).max(30).default(3),
   DISPATCH_STRATEGY: z.enum(['nearest_available', 'weighted_greedy']).default('weighted_greedy'),
   H3_ENABLED: boolFromEnv(true),
+  DISPATCH_ZONES: z.coerce.number().int().min(1).max(16).default(1),
+  DISPATCH_WORKER_ZONE: z.coerce.number().int().min(-1).default(-1),
   H3_CITY: z.string().regex(/^[a-zA-Z0-9_-]+$/).default('default'),
   GPS_MAX_SPEED_KMH: z.coerce.number().finite().positive().default(120),
   GPS_MAX_ACCURACY_M: z.coerce.number().finite().positive().default(100),
@@ -95,5 +97,8 @@ if (result.data.NODE_ENV === 'production' && result.data.JWT_SECRET === 'dev-onl
   throw new Error('JWT_SECRET must be overridden in production');
 }
 
+if (result.data.DISPATCH_WORKER_ZONE >= result.data.DISPATCH_ZONES) {
+  throw new Error('DISPATCH_WORKER_ZONE must be -1 or a configured zone index');
+}
 export const config = result.data;
 export type AppConfig = typeof config;

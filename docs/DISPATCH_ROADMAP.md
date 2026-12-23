@@ -1,6 +1,6 @@
 # Dispatch implementation plan, phases 6–10
 
-The original [hackathon roadmap](ROADMAP.md) covers the initial backend. This plan extends that work. Phases 6–9 are implemented. The baseline remains available for evaluation and rollback.
+The original [hackathon roadmap](ROADMAP.md) covers the initial backend. This plan extends that work. Phases 6–10 are implemented. The baseline remains available for evaluation and rollback.
 
 ## Phase 6 — Intelligent allocation
 
@@ -113,3 +113,14 @@ The default weighted strategy uses worker-local windows. A cold arrival waits 10
 1. Export assignment latency histograms, unassigned age, offers per order, utilization, acceptance rate, fairness, GPS rejection, queue lag, outbox lag and invariant violations. Alert on any duplicate assignment or capacity violation.
 2. Build operations dashboards and H3 supply and demand maps. Partition workers by city and zone with neighboring search and one authoritative reservation per order. Allow authorized support users to inspect recorded decisions.
 3. Benchmark skewed zones, boundary traffic, failover and larger fleets. Introduce Kafka only if measured retention, replay or consumer throughput requirements justify it. Verify recovery and privacy before enabling each rollout.
+
+### Implementation and rollout
+
+Phase 10 adds the [operations API](API_CONTRACT.md#dispatch-operations) and a manual-refresh dashboard at `/ops`. Use an existing admin token over HTTPS in deployment. Watch lag by queue, open the map to compare free slots with unassigned orders and inspect an order UUID for the recorded offer sequence. The dashboard loads no third-party scripts or map tiles. A cell with one rider can still reveal approximate location. Restrict access to trusted operations staff.
+
+- Keep one shared queue by default. The [paired benchmarks](PHASE10_BENCHMARK.md) test two partitions, uneven demand and a stopped consumer. Enable partitions when isolation is worth the extra backlog risk. No database migration is required.
+- Use one Postgres and Redis namespace per city deployment. Set the same `H3_CITY` and `DISPATCH_ZONES` (1–16) on **all** producers, relays and workers. The city name alone does not isolate orders, GPS indexes, timeouts or sweeps. Avoid mixing cities in one database.
+- Default `DISPATCH_WORKER_ZONE=-1` consumes all queues. Concurrency splits across partitions with a minimum of one per queue. Choose a zero-based index for a dedicated worker. Provision redundant consumers for every partition or keep an all-zone worker as a fallback. Each process also handles shared timeout jobs and runs recovery. More workers increase sweeper and database load.
+- To change the queue layout, pause intake, drain old jobs including delayed retries, stop old producers and consumers, then deploy the new configuration together. Confirm coverage with a paid test order in each partition and verify the dashboard shows no growing backlog. To revert, follow the same procedure with one zone and the original city. Jobs already in old queues do not migrate automatically.
+- Each sweep checks live commitments and accepted offers against order and rider records. Any duplicate, over-capacity rider or load mismatch produces an error log and a Redis stream entry in `ops:incidents:<city>` (approximate max length 100). Route these logs to on-call monitoring. No external pager is configured. Persistent problems repeat each sweep. Investigate before resuming affected dispatch. Checks sample committed state and cannot detect violations that disappear between sweeps.
+- Keep Redis Streams and Postgres for now. Revisit Kafka if consumers fall behind retention, replay needs outgrow the existing history window or sustained ingest exceeds the history flusher. The benchmark does not establish a maximum throughput or long-term retention guarantee.

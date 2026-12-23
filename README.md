@@ -84,6 +84,10 @@ Run `npm run test:stop` after stopping the evaluation server. The HTTP-only simu
 
 Each rider polls offers every 1.5 seconds and sends GPS updates every 5 seconds. Delivery spans pickup, halfway and dropoff updates. After order creation ends, the simulator allows up to 75 seconds for pending deliveries. Adjust this with `--drain-sec` for smaller fleets. Check `SIMULATOR_SUMMARY.passed` and the process exit code. Unexpected rate limits, failed requests, unfinished orders, tracking failures and invariant violations fail the run.
 
+### Dispatch operations
+
+Open `/ops` with an admin token for live dispatch metrics, the H3 capacity map and allocation history by order. Phase 10 keeps one queue by default. See [partition settings and rollout](docs/DISPATCH_ROADMAP.md#implementation-and-rollout) before enabling dedicated workers. Run `npm run benchmark:phase10` for the larger fleet and `npm run benchmark:zones` for a worker outage. See the [Phase 9 comparison](docs/PHASE10_BENCHMARK.md).
+
 ### Advanced matching
 
 Phase 9 batches competing paid READY orders, checks combined trips and updates ETAs during rider shortages. Set `DISPATCH_BATCH_ENABLED=false` on the worker for greedy selection. See [the worker settings](docs/DISPATCH_ROADMAP.md#phase-9--advanced-matching) and [the Phase 8 comparison](docs/PHASE9_BENCHMARK.md). Use `npm run benchmark:phase9` for bursts or `npm run benchmark:matching` for constrained supply.

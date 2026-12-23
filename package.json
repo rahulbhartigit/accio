@@ -28,7 +28,9 @@
     "benchmark:phase8": "sh scripts/benchmark-dispatch.sh phase8",
     "benchmark:recovery": "sh scripts/benchmark-recovery.sh",
     "benchmark:phase9": "sh scripts/benchmark-dispatch.sh phase9",
-    "benchmark:matching": "sh scripts/benchmark-recovery.sh matching"
+    "benchmark:matching": "sh scripts/benchmark-recovery.sh matching",
+    "benchmark:zones": "sh scripts/benchmark-recovery.sh zones",
+    "benchmark:phase10": "sh scripts/benchmark-dispatch.sh phase10"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.2",

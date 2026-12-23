@@ -6,7 +6,7 @@ Target workload: **300 concurrent `READY` orders / 100 riders in 2 minutes**, **
 
 [Phase 8](DISPATCH_ROADMAP.md#phase-8--reliability-and-recovery) stages order, payment and offer events in PostgreSQL. The relay publishes and schedules initial dispatch, offer timeout and redispatch jobs after commit. The watchdog reassigns dropped riders before pickup and opens admin alerts after pickup.
 
-After an order reaches `READY`, the API queues a BullMQ job on `dispatch-order`. The initial job ID is `dispatch-<orderId>`. Expiry and decline jobs include the offer ID. Delayed retries and sweeper replacements use `dispatch-<orderId>-att-v<version>` so concurrent sweeps can share one queued job. Completed and exhausted dispatch jobs are removed to allow later recovery.
+After an order reaches `READY`, the relay queues a BullMQ job on `dispatch-order` by default. The initial job ID is `dispatch-<orderId>`. Expiry and decline jobs include the offer ID. Delayed retries and sweeper replacements use `dispatch-<orderId>-att-v<version>` so concurrent sweeps can share one queued job. Completed and exhausted dispatch jobs are removed to allow later recovery.
 
 Every five seconds by default the worker expires up to 200 overdue offers and checks up to 200 unassigned `READY` orders in `SEARCHING`, `OFFERED` or `ESCALATED`. An order needs a dispatch job when there is no `CREATED` offer and `next_dispatch_at` is null or due. Workers check the deadline again under the order lock. Duplicate jobs cannot spend multiple retries during the same backoff.
 
@@ -250,3 +250,7 @@ stateDiagram-v2
 
 ### Q2: "What happens when a rider accepts after the timeout?"
 > "We don't trust a delayed queue job alone for correctness — we use three layers: a 30-second BullMQ delayed job, a 5-second Postgres safety sweeper, and an authoritative clock check inside the accept endpoint itself. When the rider calls accept, we lock `orders -> riders -> offers` and compare `expires_at` with `clock_timestamp()` in the update after all lock waits. If the delayed job hasn't fired yet but the 30 seconds have passed, the accept handler transitions the offer to `EXPIRED`, releases the rider's reserved capacity slot, **commits** that change (instead of throwing inside the transaction and rolling it back), enqueues the next dispatch attempt, and returns `409 OFFER_EXPIRED`. If the worker already expired it, it returns the same `409 OFFER_EXPIRED`. And if accept and expiry collide at the exact same instant, whichever acquires the row locks first wins — never both."
+
+## Phase 10 queue routing
+
+The default city and a single partition preserve `dispatch-order`. Other layouts use `dispatch-order-<city>-<zone>`. Producers read the pickup for multi-zone jobs, compute its resolution 8 H3 index, shift out 21 unused bits and take the remainder modulo the partition count. A partition groups cells and need not be geographically contiguous. Each queue has a separate matching window. The partition never filters rider candidates. Neighboring H3 cells and the Redis GEO fallback remain searchable, even across queue boundaries. Order locks, offer uniqueness, version checks and atomic rider reservations still arbitrate contention between workers. See the [rollout procedure](DISPATCH_ROADMAP.md#implementation-and-rollout).

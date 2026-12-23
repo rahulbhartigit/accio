@@ -19,6 +19,13 @@ if [ "${1:-}" = matching ]; then
   fixture=matching
   export DISPATCH_BATCH_ENABLED=true DISPATCH_STRATEGY=weighted_greedy OSRM_URL=''
 fi
+if [ "${1:-}" = zones ]; then
+  ref=a8d89e1
+  prior=phase9
+  current=phase10
+  fixture=zones
+  export DISPATCH_ZONES=2 H3_ENABLED=true DISPATCH_BATCH_ENABLED=true DISPATCH_STRATEGY=weighted_greedy OSRM_URL=''
+fi
 git archive "$ref" | tar -x -C "$baseline"
 ln -s "$PWD/node_modules" "$baseline/node_modules"
 for phase in "$prior" "$current"; do

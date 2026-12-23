@@ -274,3 +274,19 @@ Returns HTTP 200 with `{ "alerts": [ { "order_id": "uuid", "rider_id": "uuid", "
 
 #### `GET /ready` (Public)
 - Readiness: pings Postgres (`SELECT 1`) + Redis (`PING`). `200 { "status": "ready", "postgres": "up", "redis": "up" }` or `503`.
+
+## Dispatch operations
+
+`GET /ops` returns a data-free HTML dashboard. Enter an admin JWT without the Bearer prefix and select **Refresh snapshot**. The browser sends the token in the Authorization header and uses no persistent application storage. Both JSON reads below require an admin bearer token and return `Cache-Control: no-store`. Missing or invalid credentials return 401 and other roles receive 403.
+
+**GET /api/admin/operations**
+
+- `assignment_seconds` contains cumulative counts from READY to the current assignment for orders ready in the last 24 hours. Bounds are inclusive and null is the total. `offers_per_order` includes ready orders with zero offers in that cohort. `acceptance` counts accepted and subsequently reassigned offers divided by those plus expired and declined offers. Null ratios mean no observations.
+- `waiting` and `oldest_seconds` cover all unassigned READY orders, including pending offers. `online` uses fresh Redis heartbeats. `utilization` divides their occupied slots by total capacity. `fairness` is Jain’s index (sum squared divided by fleet size times sum of squares) across that fleet's accepted offer counts by creation time over 24 hours, including idle riders. One means equal counts. It does not adjust for shift length.
+- `cells` contains H3 resolution 8 identifiers, cell boundaries in latitude/longitude order, free slots and waiting orders. Only riders with a known position contribute map supply. Capacity does not guarantee eligibility for a particular trip.
+- `gps` tracks HTTP 200 and 400 location responses since the city counter was reset, including validation errors. `history_entries` is stream length. `queues` reports waiting and delayed counts and the head waiting job's age less its initial delay in seconds. This is approximate on retries. `outbox` counts unpublished events and measures the oldest event's age from its payload timestamp, including backoff.
+- `invariants` provides duplicate order, over-capacity rider and load mismatch counts. `alerts` includes nonzero counts. The checks share a SQL snapshot. The wider response combines independent Redis and SQL reads and can change during sampling. Use occasional refreshes because the endpoint aggregates the online fleet and recent order history on demand.
+
+**GET /api/admin/orders/{id}/decisions**
+
+Supply a UUID. Returns offers in creation order with status, round, timestamp and allowlisted allocation details including matching strategy, candidate count, score factors, ETA source and load when recorded. Legacy fields can be absent. No offers or unknown order returns an empty array. Does not expose rider IDs, exact locations, arbitrary decision JSON or attempts that produced no offer.
