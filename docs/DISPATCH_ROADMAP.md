@@ -1,6 +1,6 @@
 # Dispatch implementation plan, phases 6–10
 
-The original [hackathon roadmap](ROADMAP.md) covers the initial backend. This plan extends that work. Only Phase 6 is implemented. The baseline remains available for evaluation and rollback.
+The original [hackathon roadmap](ROADMAP.md) covers the initial backend. This plan extends that work. Phases 6 and 7 are implemented. The baseline remains available for evaluation and rollback.
 
 ## Phase 6 — Intelligent allocation
 
@@ -35,7 +35,7 @@ Lower cost wins within a tier. Divide the weighted sum by the sum of weights. Ea
 
 Idle time begins at the later of the last transition to zero load and the current online session start. A Redis session key expires after a heartbeat gap. A missing key earns zero idle credit. New riders have an acceptance prior of 80%. Cancelled and pending offers do not affect that history.
 
-For a rider already assigned a delivery, the next stop is its restaurant before pickup and its customer after pickup. Pending offers affect load only. The detour signal is a heuristic. It does not enforce delivery deadlines, model traffic or optimize a full route. Ranking is a snapshot and may change during competing claims. Capacity is enforced at reservation. Long-idle priority is bounded by ETA and eligibility, so it cannot guarantee every rider an order.
+For a rider already assigned a delivery, the next stop is its restaurant before pickup and its customer after pickup. In Phase 6 pending offers affected load only. Phase 7 includes their pickup stops. The detour signal is a heuristic. It does not enforce delivery deadlines, model traffic or optimize a full route. Ranking is a snapshot and may change during competing claims. Capacity is enforced at reservation. Long-idle priority is bounded by ETA and eligibility, so it cannot guarantee every rider an order.
 
 Inspect decisions in PostgreSQL without changing public rider responses.
 
@@ -47,10 +47,24 @@ ORDER BY created_at DESC LIMIT 10;
 
 ## Phase 7 — Geospatial intelligence
 
-1. Validate session sequence, timestamps, accuracy and implied movement atomically before accepting GPS updates. Rejected packets must leave the last valid heartbeat and position unchanged.
-2. Add an optional H3 index with city and cell membership. Update old and new cells together and search adjacent cells across borders. Retain Redis GEO and exact distance checks as the reference.
-3. Shortlist by distance and load, then request road travel times outside row locks. Bound timeouts, cache estimates and fall back to the current estimator during outages. Revalidate candidates before reservation.
-4. Add hard detour and food-wait budgets for combined trips. Test late packets, GPS jumps, boundary crossings, road barriers, provider failures and delivery deadline violations. Compare pickup prediction error and search latency against Phase 6.
+Implemented on top of Phase 6. No PostgreSQL schema changes. See [benchmark and interpretation](PHASE7_BENCHMARK.md).
+
+### GPS acceptance and search
+
+- A single Redis Lua call validates a location before updating the position hash, global GEO, heartbeat, online session and H3 indexes. Invalid pings return HTTP 400 without changing those keys, extending the session, queuing history or emitting tracking events. The [API contract](API_CONTRACT.md) describes the optional fields.
+- Explicit fix times must increase and be within one offline threshold in the past (60 seconds by default) or five seconds in the future. Sequence checking starts with the first numbered fix and resets on heartbeat expiry. Clients without timestamps use server time. A supplied accuracy above `GPS_MAX_ACCURACY_M=100` or speed above `GPS_MAX_SPEED_KMH=120` fails validation. The movement limit allows 30 m of jitter plus the configured speed times elapsed fix time. Eval seeding establishes a position but leaves the first real fix free to establish a movement baseline.
+- With `H3_ENABLED=true`, maintain a resolution 7 cell per rider under `H3_CITY=default`. This is a deployment namespace. Use the same value on the API and worker. Moving riders leave the old cell atomically. Stale pruning checks last seen again before removing membership.
+- Search cells overlapping a conservative bounding box. Run Redis GEO radius checks inside each cell and merge by distance before heartbeat filtering. Use global GEO if city coverage counts differ, the cell search is empty, the radius exceeds 20 km, the center is above 70 degrees absolute latitude or the box crosses the date line. Disabling H3 also selects global GEO. The city namespace does not partition order ownership.
+
+### Road times and combined trips
+
+1. Leave `OSRM_URL` empty for the Phase 6 distance model. To use road times set the worker's URL to a trusted OSRM server root reachable from the worker. The driving Table request sends rider, pickup and existing next-stop coordinates, potentially including customer destinations. Use an approved private endpoint and restrict access to its logs. The local benchmark never sends coordinates to an external service.
+2. Preview eligible riders outside any database transaction. Sort by distance in km plus 0.5 per reserved slot. Keep up to `OSRM_SHORTLIST=12` including an idle alternative where available. Bound the matrix to 100 points. Cache complete estimates per worker for 30 seconds, up to 4096 entries. `OSRM_TIMEOUT_MS=300` bounds the request.
+3. Refresh candidates after routing. Discard stale estimates for moved riders or changed stops. Prefer complete road estimates, keeping distance candidates as fallback for missing results, provider errors or contention. Re-read order state, history and stops under the order lock. Claim only riders whose load still matches the scoring snapshot. The existing offer and capacity invariants remain in force.
+4. For each busy rider model inserting the proposed pickup before each existing next stop. Include pending offers and accepted trips. Reject if any additional travel exceeds `DISPATCH_MAX_DETOUR_MIN=5` or if the proposed or an existing uncollected meal would wait more than `DISPATCH_MAX_FOOD_WAIT_MIN=20` from READY to estimated collection. An idle rider can still rescue an overdue order. These are hard filters on estimated next stops, not a full itinerary guarantee.
+5. Version 2 decisions record the selected source (`road` or `distance`), projected food wait, detour, score and reservation load in `offers.allocation_decision`. Routing affects weighted dispatch only. SSE tracking retains its existing smoothed distance model.
+
+Rebuild with `docker compose up -d --build api worker`. Set `H3_ENABLED=false` and clear `OSRM_URL` to use global GEO and local estimates while retaining GPS and trip safeguards. To reproduce the original Phase 6 behavior use commit `c20f665`.
 
 ## Phase 8 — Reliability and recovery
 

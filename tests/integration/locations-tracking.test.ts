@@ -1,3 +1,4 @@
+import { pruneSpatial } from '../../src/modules/locations/spatial.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -106,11 +107,35 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
     }
     if (userIds.length > 0) {
       await redis.del(...[rider1Id, rider2Id].flatMap((id) => [REDIS_KEYS.riderActiveOrders(id), REDIS_KEYS.riderPos(id), REDIS_KEYS.onlineSince(id)]));
-      await redis.zrem(REDIS_KEYS.ridersGeo, ...userIds);
-      await redis.zrem(REDIS_KEYS.ridersLastSeen, ...userIds);
+      await pruneSpatial(userIds, Number.MAX_SAFE_INTEGER);
       await db.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [userIds]);
     }
     await app.close();
+  });
+
+  it('rejects bad GPS fixes without changing heartbeat, position, history or index', async () => {
+    const now = Date.now();
+    const submit = (fields: Record<string, unknown>) => app.inject({
+      method: 'POST', url: `/api/riders/${rider1Id}/location`,
+      headers: { authorization: `Bearer ${rider1Token}` },
+      payload: { lat: 28.6139, lng: 77.21, sequence: 2, timestamp: now, ...fields },
+    });
+    expect((await submit({ sequence: 1, timestamp: new Date(now - 1000).toISOString(), accuracy_m: 7 })).statusCode).toBe(200);
+    const state = () => Promise.all([
+      redis.hgetall(REDIS_KEYS.riderPos(rider1Id)), redis.zscore(REDIS_KEYS.ridersLastSeen, rider1Id),
+      redis.zscore(REDIS_KEYS.ridersGeo, rider1Id), redis.llen(REDIS_KEYS.historyQueue),
+      redis.hget('riders:h3:membership', rider1Id),
+    ]);
+    const before = await state();
+    await redis.expire(REDIS_KEYS.onlineSince(rider1Id), 10);
+    for (const bad of [{ sequence: 1 }, { sequence: -1 }, { timestamp: 'xxx' }, { timestamp: now - 2000 },
+      { timestamp: now + 60_000 }, { timestamp: now - 61_000 }, { accuracy_m: 150 }, { lat: 29 }, { speed_kmh: 180 }]) {
+      expect((await submit(bad)).statusCode).toBe(400);
+      expect(await state()).toEqual(before);
+    }
+    expect(await redis.ttl(REDIS_KEYS.onlineSince(rider1Id))).toBeLessThanOrEqual(10);
+    expect((await submit({ timestamp: now / 1000 })).statusCode).toBe(200);
+    await redis.del(REDIS_KEYS.onlineSince(rider1Id));
   });
 
   it('validates location bounds, enforces rider ownership, and excludes >60s offline riders', async () => {
@@ -158,7 +183,14 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
     return id;
   }
 
+  async function simulateElapsedTravel(id: string, ms: number) {
+    const key = REDIS_KEYS.riderPos(id);
+    if (await redis.hexists(key, 'fix_ms')) await redis.hset(key, 'fix_ms', Date.now() - ms);
+  }
+
   async function pingRider(lat: number) {
+    // Tracking fixtures compress minutes of travel into a single tick.
+    await simulateElapsedTravel(rider2Id, 600_000);
     const response = await app.inject({
       method: 'POST', url: `/api/riders/${rider2Id}/location`,
       headers: { authorization: `Bearer ${rider2Token}` }, payload: { lat, lng: 77.21 },
@@ -382,6 +414,7 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
       { lat: 28.6250, lng: 77.2180 },
     ];
     for (const c of coords) {
+      await simulateElapsedTravel(rider1Id, 60_000);
       const ping = await app.inject({
         method: 'POST',
         url: `/api/riders/${rider1Id}/location`,

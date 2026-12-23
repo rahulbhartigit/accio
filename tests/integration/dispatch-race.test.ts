@@ -1,3 +1,4 @@
+import { pruneSpatial } from '../../src/modules/locations/spatial.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { onTestFinished, afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -28,9 +29,8 @@ describe('G1 Dispatch correctness & race tests', () => {
       await db.query('DELETE FROM orders WHERE id = ANY($1::uuid[])', [orderIds]);
     }
     if (userIds.length > 0) {
-      await redis.zrem(REDIS_KEYS.ridersGeo, ...userIds);
+      await pruneSpatial(userIds, Number.MAX_SAFE_INTEGER);
       await redis.del(...userIds.map(REDIS_KEYS.onlineSince));
-      await redis.zrem(REDIS_KEYS.ridersLastSeen, ...userIds);
       await db.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [userIds]);
     }
     await app.close();
@@ -295,6 +295,53 @@ describe('G1 Dispatch correctness & race tests', () => {
       } else expect(decision.reservedLoadBefore).toBe(1);
     },
   );
+
+  it('rechecks capacity after routing and holds no database locks during the provider call', async ({ onTestFinished }) => {
+    const original = config.OSRM_URL;
+    onTestFinished(() => { config.OSRM_URL = original; vi.unstubAllGlobals(); });
+    config.OSRM_URL = 'http://fixture.test';
+    const cust = await seedActor('customer', 41, 77);
+    const rest = await seedActor('restaurant', 41, 77);
+    const near = await seedActor('rider', 41.001, 77, 1);
+    const far = await seedActor('rider', 41.004, 77, 1);
+    const order = await seedReadyOrder(cust.id, rest.id, 41, 77);
+    let changed = false;
+    vi.stubGlobal('fetch', async () => {
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('SELECT id FROM orders WHERE id=$1 FOR UPDATE NOWAIT', [order]);
+        await client.query('SELECT id FROM riders WHERE id=$1 FOR UPDATE NOWAIT', [near.id]);
+        await client.query('UPDATE riders SET active_load=1 WHERE id=$1', [near.id]);
+        await client.query('COMMIT');
+        changed = true;
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
+      }
+      return Response.json({code:'Ok', durations:[[0],[10],[60]]});
+    });
+    const result = await processDispatchJob(order);
+    expect(changed).toBe(true);
+    expect(result.riderId).toBe(far.id);
+    const decision = await db.query('SELECT allocation_decision FROM offers WHERE id=$1',[result.offerId]);
+    expect(decision.rows[0].allocation_decision.selected).toMatchObject({source:'road', eta:1});
+    await db.query('UPDATE riders SET active_load=0 WHERE id=$1',[near.id]);
+  });
+
+  it.each([true,false])('refuses another trip when food is overdue, accepted=%s', async accepted => {
+    const lat = accepted ? 42 : 43;
+    const cust = await seedActor('customer', lat, 77);
+    const rest = await seedActor('restaurant', lat, 77);
+    const rider = await seedActor('rider', lat, 77, 2);
+    const first = await seedReadyOrder(cust.id,rest.id,lat,77);
+    const offer = await processDispatchJob(first);
+    if (accepted) await acceptOffer(rider.id,offer.offerId!);
+    await db.query("UPDATE orders SET ready_at=now()-interval '25 minutes' WHERE id=$1",[first]);
+    const next = await seedReadyOrder(cust.id,rest.id,lat,77);
+    expect((await processDispatchJob(next)).kind).toBe('RETRY');
+    expect((await db.query('SELECT active_load FROM riders WHERE id=$1',[rider.id])).rows[0].active_load).toBe(1);
+  });
 
   it('immediately expands past a full rider and resets idle credit after a heartbeat gap', async () => {
     const cust = await seedActor('customer', 37, 77);

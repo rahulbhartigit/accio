@@ -62,6 +62,8 @@ describe('weighted dispatch scoring', () => {
   it('penalizes an extra trip away from an existing stop and clamps the detour', () => {
     const away = rider('a', 1, { active_load: 1, stops: [{ lat: 0.02, lng: 0 }] });
     const along = rider('b', 1, { active_load: 1, stops: [{ lat: -0.02, lng: 0 }] });
+    expect(rank(away, along).map(r => r.id)).toEqual(['b']);
+    config.DISPATCH_MAX_DETOUR_MIN = 10;
     const ranked = rank(away, along);
     expect(ranked[0]?.id).toBe('b');
     expect(ranked[0]?.detour).toBeCloseTo(0);

@@ -1,3 +1,4 @@
+import { routePoint, type RoadTimes } from './routing.js';
 import { config } from '../../common/config.js';
 import type { LatLng } from '../../common/types.js';
 import { travelMinutes } from '../locations/eta.js';
@@ -10,7 +11,7 @@ export interface RiderStats {
   idle_since: Date;
   accepted: number;
   outcomes: number;
-  stops: LatLng[] | null;
+  stops: (LatLng & { readyMs?: number | null })[] | null;
 }
 
 export function dispatchWeights() {
@@ -33,6 +34,8 @@ export function rankRiders(
   sessions: Map<string, number>,
   radiusKm: number,
   now = Date.now(),
+  roads = new Map<string, RoadTimes>(),
+  readyMs = now,
 ) {
   const byId = new Map(stats.map(row => [row.id, row]));
   const weights = dispatchWeights();
@@ -51,16 +54,24 @@ export function rankRiders(
     if (!local && !idle) continue;
     if (local && idle) hasLocalIdle = true;
 
-    const eta = travelMinutes(rider, pickup);
+    const estimate = roads.get(row.id);
+    const road = estimate && row.stops?.some(stop => !estimate.stops.has(routePoint(stop))) ? undefined : estimate;
+    const eta = road?.pickup ?? travelMinutes(rider, pickup);
+    const source = road ? 'road' : 'distance';
     const since = Math.max(row.idle_since.getTime(), sessions.get(row.id) ?? now);
     const idleMinutes = idle ? Math.max(0, (now - since) / 60_000) : 0;
     // Beta(4,1) prior prevents one response from dominating a new rider's score.
     const acceptance = (4 + row.accepted) / (5 + row.outcomes);
     // Extra travel if we insert the pickup before an existing next stop.
     let detour = 0;
+    let foodWait = Math.max(0, now - readyMs) / 60_000 + eta;
     for (const stop of row.stops ?? []) {
-      detour = Math.max(detour, eta + travelMinutes(pickup, stop) - travelMinutes(rider, stop));
+      const leg = road?.stops.get(routePoint(stop));
+      const arrival = eta + (leg?.viaPickup ?? travelMinutes(pickup, stop));
+      detour = Math.max(detour, arrival - (leg?.direct ?? travelMinutes(rider, stop)));
+      if (stop.readyMs != null) foodWait = Math.max(foodWait, (now - stop.readyMs) / 60_000 + arrival);
     }
+    if (!idle && (detour > config.DISPATCH_MAX_DETOUR_MIN || foodWait > config.DISPATCH_MAX_FOOD_WAIT_MIN)) continue;
     const factors = {
       eta: clamp(eta / 15), load: row.active_load / row.capacity,
       detour: clamp(detour / 5), idle: 1 - clamp(idleMinutes / 15),
@@ -68,11 +79,16 @@ export function rankRiders(
     };
     const score = (Object.keys(weights) as Array<keyof typeof weights>)
       .reduce((sum, key) => sum + factors[key] * weights[key], 0) / total;
-    bestEta = Math.min(bestEta, eta);
-    scored.push({ id: row.id, local, idle, eta, idleMinutes, acceptance, detour, score, factors, load: row.active_load });
+
+    scored.push({ id: row.id, local, idle, eta, source, foodWait, idleMinutes, acceptance, detour, score, factors, load: row.active_load });
   }
 
-  const ranked = scored.filter(r => r.local || !hasLocalIdle).map(r => {
+  const eligible = scored.filter(r => r.local || !hasLocalIdle);
+  const routed = eligible.some(r => r.source === 'road');
+  for (const r of eligible) {
+    if (!routed || r.source === 'road') bestEta = Math.min(bestEta, r.eta);
+  }
+  const ranked = eligible.map(r => {
     const preferred = config.DISPATCH_PREFER_IDLE && r.idle && r.eta <= bestEta + config.DISPATCH_IDLE_ETA_TOLERANCE_MIN;
     // Long-idle riders within the ETA budget get first refusal. Outside
     // that budget keep idle candidates as fallbacks behind faster riders.
@@ -80,7 +96,7 @@ export function rankRiders(
       : preferred ? (r.idleMinutes >= 15 ? 0 : 1) : r.idle ? 3 : 2;
     return { ...r, preferred, priority };
   });
-  ranked.sort((a, b) => a.priority - b.priority ||
+  ranked.sort((a, b) => Number(b.source === 'road') - Number(a.source === 'road') || a.priority - b.priority ||
     (a.priority === 0 && a.preferred ? b.idleMinutes - a.idleMinutes : 0) ||
     a.score - b.score || a.eta - b.eta || b.idleMinutes - a.idleMinutes || a.id.localeCompare(b.id));
   return ranked;

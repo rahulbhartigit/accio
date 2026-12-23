@@ -11,30 +11,53 @@ base=http://127.0.0.1:33456
 project="tomato-benchmark-$$"
 compose() { docker compose --env-file /dev/null -p "$project" -f compose.test.yml "$@"; }
 cleanup() {
-  for pid in ${api:-} ${worker:-}; do kill "$pid" 2>/dev/null || true; wait "$pid" || true; done
-  api= worker=
+  for pid in ${api:-} ${worker:-} ${fixture:-}; do kill "$pid" 2>/dev/null || true; wait "$pid" || true; done
+  api= worker= fixture=
   compose down -v
 }
 npm run build
 node -e 'require("node:net").createServer().listen(33456, "127.0.0.1", function () { this.close() })'
-for strategy in nearest_available weighted_greedy; do
-  export DISPATCH_STRATEGY=$strategy
+export GPS_MAX_SPEED_KMH=3000 H3_ENABLED=true OSRM_URL=''
+runs="nearest_available weighted_greedy"
+if [ "${1:-}" = phase7 ]; then
+  runs="phase6 phase7"
+  baseline=$(mktemp -d)
+  trap 'rm -rf "$baseline"' EXIT
+  git archive c20f665 | tar -x -C "$baseline"
+  ln -s "$PWD/node_modules" "$baseline/node_modules"
+  (cd "$baseline" && npm run build)
+fi
+for strategy in $runs; do
+  build=dist
+  case "$strategy" in
+    phase6) build="$baseline/dist"; export DISPATCH_STRATEGY=weighted_greedy ;;
+    phase7) export DISPATCH_STRATEGY=weighted_greedy OSRM_URL=http://127.0.0.1:33457
+      node scripts/road-fixture.mjs & fixture=$! ;;
+    *) export DISPATCH_STRATEGY=$strategy ;;
+  esac
   echo "Strategy $strategy"
-  trap cleanup EXIT
+  trap 'cleanup; if [ -n "${baseline:-}" ]; then rm -rf "$baseline"; fi' EXIT
   compose up -d --wait
   npm run migrate:compiled
-  node dist/src/server.js & api=$!
-  node dist/src/worker.js & worker=$!
+  node "$build"/src/server.js & api=$!
+  node "$build"/src/worker.js & worker=$!
   for i in $(seq 1 30); do
     if curl -fs "$base/ready" >/dev/null; then break; fi
     sleep 0.3
   done
   kill -0 "$api" "$worker"
+  if [ -n "${fixture:-}" ]; then
+    kill -0 "$fixture"
+    curl -fsS "$OSRM_URL/ready" >/dev/null
+  fi
   curl -fsS "$base/ready" >/dev/null
   node dist/scripts/simulator.js --base-url "$base" --seed 42 --orders "${BENCH_ORDERS:-300}" \
     --riders 100 --duration-sec "${BENCH_DURATION_SEC:-120}" --verify-db
   compose exec -T postgres-test psql -U tomato -d tomato_test -v ON_ERROR_STOP=1 <<'SQL'
 SELECT allocation_decision->>'strategy' AS strategy, count(*) AS offers,
+  count(*) FILTER (WHERE allocation_decision#>>'{selected,source}'='road') AS routed,
+  round(avg(abs((allocation_decision#>>'{selected,eta}')::numeric*60 - extract(epoch FROM picked_up_at-offers.created_at))) FILTER (WHERE offers.status='ACCEPTED'),3) AS pickup_mae_s,
+  round((percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM offers.created_at-ready_at)*1000))::numeric,2) AS offer_p95_ms,
   count(DISTINCT rider_id) AS riders_used,
   count(*) FILTER (WHERE (allocation_decision->>'reservedLoadBefore')::int > 0) AS busy_offers,
   round(avg(distance_km)::numeric,3) AS mean_km,
@@ -45,3 +68,4 @@ SQL
   cleanup
   trap - EXIT
 done
+if [ -n "${baseline:-}" ]; then rm -rf "$baseline"; fi

@@ -22,7 +22,9 @@
     "smoke": "sh scripts/smoke.sh",
     "test:services": "docker compose -f compose.test.yml up -d --wait && DATABASE_URL=postgresql://tomato:tomato@127.0.0.1:55432/tomato_test DOTENV_CONFIG_PATH=/dev/null npm run migrate",
     "test:stop": "docker compose -f compose.test.yml down",
-    "benchmark:dispatch": "sh scripts/benchmark-dispatch.sh"
+    "benchmark:dispatch": "sh scripts/benchmark-dispatch.sh",
+    "benchmark:phase7": "sh scripts/benchmark-dispatch.sh phase7",
+    "benchmark:bridge": "DOTENV_CONFIG_PATH=/dev/null DATABASE_URL=postgresql://localhost/unused tsx scripts/benchmark-bridge.ts"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.2",
@@ -34,6 +36,7 @@
     "dotenv": "^16.4.7",
     "fastify": "^5.2.1",
     "fastify-type-provider-zod": "^4.0.2",
+    "h3-js": "^4.5.0",
     "ioredis": "^5.4.2",
     "jose": "^5.9.6",
     "pg": "^8.13.1",

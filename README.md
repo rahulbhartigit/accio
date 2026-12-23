@@ -64,6 +64,8 @@ Start fresh test services, then run these commands in a separate terminal. The e
 
 ```sh
 npm run test:services
+# Only for accelerated five-second simulator jumps on disposable services
+export GPS_MAX_SPEED_KMH=3000
 export DOTENV_CONFIG_PATH=/dev/null ENABLE_EVAL_ENDPOINTS=true RUN_WORKER_IN_PROCESS=true
 export DATABASE_URL=postgresql://tomato:tomato@127.0.0.1:55432/tomato_test
 export REDIS_URL=redis://127.0.0.1:56379 HOST=127.0.0.1 PORT=3300 LLM_PROVIDER=none
@@ -81,6 +83,10 @@ DATABASE_URL=postgresql://tomato:tomato@127.0.0.1:55432/tomato_test npm run simu
 Run `npm run test:stop` after stopping the evaluation server. The HTTP-only simulator omits `--verify-db` and needs no database credentials.
 
 Each rider polls offers every 1.5 seconds and sends GPS updates every 5 seconds. Delivery spans pickup, halfway and dropoff updates. After order creation ends, the simulator allows up to 75 seconds for pending deliveries. Adjust this with `--drain-sec` for smaller fleets. Check `SIMULATOR_SUMMARY.passed` and the process exit code. Unexpected rate limits, failed requests, unfinished orders, tracking failures and invariant violations fail the run.
+
+### Dispatch and location quality
+
+Phase 7 validates GPS movement, uses H3 with Redis GEO fallback, and checks food wait and detour limits. The worker uses local distance estimates until you configure a trusted OSRM Table endpoint via `OSRM_URL`. See [configuration and rollout](docs/DISPATCH_ROADMAP.md#phase-7--geospatial-intelligence) and [the Phase 6 versus Phase 7 benchmark](docs/PHASE7_BENCHMARK.md). Run `npm run benchmark:phase7` with Git history available.
 
 Dispatch uses `weighted_greedy` by default. Set `DISPATCH_STRATEGY=nearest_available` to restore distance ordering. See the [Phase 6–10 plan and scoring rules](docs/DISPATCH_ROADMAP.md) and run `npm run benchmark:dispatch` to [compare both strategies](docs/DISPATCH_BENCHMARK.md) on disposable Docker services.
 

@@ -1,6 +1,6 @@
 # Stage 2 Progress
 
-Phase 6 adds [weighted allocation](docs/DISPATCH_ROADMAP.md), migration 004, scoring and dispatch race tests, and a [paired benchmark](docs/DISPATCH_BENCHMARK.md). Phases 7–10 are planned.
+Phase 6 adds [weighted allocation](docs/DISPATCH_ROADMAP.md), migration 004, scoring and dispatch race tests, and a [paired benchmark](docs/DISPATCH_BENCHMARK.md). Phase 7 adds atomic GPS validation, H3 search, OSRM estimates, combined-trip limits and a [paired benchmark](docs/PHASE7_BENCHMARK.md). Phases 8–10 are planned.
 
 Status values: `not started` · `in progress` · `done` · `blocked`. Evidence is a commit hash or named test/command.
 

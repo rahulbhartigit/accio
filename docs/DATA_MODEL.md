@@ -255,9 +255,12 @@ Index: `idx_delay_class_order ON delay_classifications (order_id, created_at DES
 | Key Pattern | Redis Type | Contents | TTL | Expected Cardinality |
 |---|---|---|---|---|
 | `rider:online_since:{riderId}` | String | Continuous session start in Unix ms | Offline threshold, renewed on ping | Online riders |
+| `riders:h3:{city}:{cell}` | GEO | Riders in resolution 7 cell | Move or stale prune | Local fleet |
+| `riders:h3:membership` | HASH | Rider ID to current GEO cell key | Move or stale prune | Indexed fleet |
+| `riders:h3:{city}:members` | SET | Rider IDs for coverage check | Move or stale prune | Indexed city |
 | `riders:geo` | `GEO` (Sorted Set) | Member: `rider_id`, score: geohash of `(lng, lat)` | None (filtered by `riders:last_seen`) | 100 (eval) – 50k (city) |
 | `riders:last_seen` | `ZSET` | Member: `rider_id`, score: Unix ms of last ping | None (pruned when > 1h stale) | 100 – 50k |
-| `rider:pos:{riderId}` | `HASH` | `lat`, `lng`, `speed_kmh`, `heading`, `ts_ms`, `flushed_at_ms` | `300s` | 100 – 50k |
+| `rider:pos:{riderId}` | `HASH` | `lat`, `lng`, `speed_kmh`, `heading`, `ts_ms`, `fix_ms`, `sequence`, `accuracy_m`, `flushed_at_ms` | Greater of 300s and offline threshold | 100 – 50k |
 | `rider:active_orders:{riderId}` | `SET` | Assigned order IDs or an idle marker | Active `60s`, idle `15s` | Recently pinging riders |
 | `loc:history:queue` | `LIST` | JSON location samples queued for worker batch insert into `rider_location_history` | None (drained every 5s) | 0 – 1k |
 | `track:order:{orderId}` | `Pub/Sub channel` | JSON SSE event envelope (`id`, `event`, `data`) | Ephemeral | 1 per active SSE viewer |

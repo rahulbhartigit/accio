@@ -5,17 +5,10 @@ import type { LatLng, OrderStatus } from '../../common/types.js';
 import { publishTrackingEvent } from '../tracking/publisher.js';
 import { computeEta, type EtaPhase } from './eta.js';
 
-export const REDIS_KEYS = {
-  onlineSince: (id: string) => `rider:online_since:${id}`,
-  ridersGeo: 'riders:geo',
-  ridersLastSeen: 'riders:last_seen',
-  historyQueue: 'loc:history:queue',
-  riderPos: (riderId: string) => `rider:pos:${riderId}`,
-  riderActiveOrders: (riderId: string) => `rider:active_orders:${riderId}`,
-  orderEtaState: (orderId: string) => `order:eta_state:${orderId}`,
-} as const;
+import { REDIS_KEYS } from './keys.js';
+import { nearby, pruneSpatial, storeFix } from './spatial.js';
+export { REDIS_KEYS };
 
-const RIDER_POS_TTL_SECONDS = 300;
 const ACTIVE_ORDERS_CACHE_TTL_SECONDS = 60;
 const IDLE_MARKER = 'idle';
 const IDLE_CACHE_TTL_SECONDS = 15;
@@ -29,6 +22,8 @@ export interface RiderLocationInput {
   lng: number;
   heading?: number | undefined;
   speed_kmh?: number | undefined;
+  sequence?: number | undefined;
+  accuracyM?: number | undefined;
   timestampMs?: number | undefined;
 }
 
@@ -75,20 +70,7 @@ export async function seedRiderLocation(
   lng: number,
   nowMs = Date.now(),
 ): Promise<void> {
-  await redis
-    .pipeline()
-    .set(REDIS_KEYS.onlineSince(riderId), String(nowMs), 'EX', config.RIDER_OFFLINE_THRESHOLD_SECONDS, 'NX')
-    .expire(REDIS_KEYS.onlineSince(riderId), config.RIDER_OFFLINE_THRESHOLD_SECONDS)
-    .geoadd(REDIS_KEYS.ridersGeo, lng, lat, riderId)
-    .zadd(REDIS_KEYS.ridersLastSeen, String(nowMs), riderId)
-    .hset(REDIS_KEYS.riderPos(riderId), {
-      lat: String(lat),
-      lng: String(lng),
-      ts_ms: String(nowMs),
-      flushed_at_ms: String(nowMs),
-    })
-    .expire(REDIS_KEYS.riderPos(riderId), RIDER_POS_TTL_SECONDS)
-    .exec();
+  await storeFix(riderId, { lat, lng }, nowMs, true);
 }
 
 export async function setRiderActiveOrder(riderId: string, orderId: string): Promise<void> {
@@ -191,18 +173,7 @@ export async function findNearestOnlineRiders(
   limit: number | null = 30,
   nowMs = Date.now(),
 ): Promise<CandidateRider[]> {
-  const raw = (await redis.geosearch(
-    REDIS_KEYS.ridersGeo,
-    'FROMLONLAT',
-    pickupLng,
-    pickupLat,
-    'BYRADIUS',
-    radiusKm,
-    'km',
-    'ASC',
-    'WITHDIST',
-    'WITHCOORD',
-  )) as Array<[string, string, [string, string]]>;
+  const raw = await nearby(pickupLat, pickupLng, radiusKm);
 
   if (!raw || raw.length === 0) return [];
 
@@ -233,32 +204,9 @@ export async function recordRiderLocation(
   input: RiderLocationInput,
 ): Promise<{ rider_id: string; status: 'OK'; online: true; active_orders_updated: number }> {
   const nowMs = Date.now();
-  const tsMs = input.timestampMs && Number.isFinite(input.timestampMs)
-    ? Math.min(input.timestampMs, nowMs + 5_000)
-    : nowMs;
-
+  const tsMs = input.timestampMs ?? nowMs;
   const posKey = REDIS_KEYS.riderPos(riderId);
-  const prevFlushedRaw = await redis.hget(posKey, 'flushed_at_ms');
-  const prevFlushedMs = prevFlushedRaw ? Number(prevFlushedRaw) : 0;
-
-  const hashFields: Record<string, string> = {
-    lat: String(input.lat),
-    lng: String(input.lng),
-    ts_ms: String(nowMs),
-  };
-  if (input.heading !== undefined) hashFields.heading = String(input.heading);
-  if (input.speed_kmh !== undefined) hashFields.speed_kmh = String(input.speed_kmh);
-
-  // Hot path: single Redis pipeline, zero synchronous Postgres writes for idle riders
-  await redis
-    .pipeline()
-    .set(REDIS_KEYS.onlineSince(riderId), String(nowMs), 'EX', config.RIDER_OFFLINE_THRESHOLD_SECONDS, 'NX')
-    .expire(REDIS_KEYS.onlineSince(riderId), config.RIDER_OFFLINE_THRESHOLD_SECONDS)
-    .geoadd(REDIS_KEYS.ridersGeo, input.lng, input.lat, riderId)
-    .zadd(REDIS_KEYS.ridersLastSeen, String(nowMs), riderId)
-    .hset(posKey, hashFields)
-    .expire(posKey, RIDER_POS_TTL_SECONDS)
-    .exec();
+  const prevFlushedMs = await storeFix(riderId, input, nowMs);
 
   const activeOrders = await loadActiveOrders(riderId);
 
@@ -416,16 +364,7 @@ export async function cleanupOfflineRiders(nowMs = Date.now()): Promise<{ marked
 
   const pruneCutoffMs = nowMs - STALE_PRUNE_MS;
   const veryStaleIds = await redis.zrangebyscore(REDIS_KEYS.ridersLastSeen, '-inf', pruneCutoffMs, 'LIMIT', 0, 500);
-  let pruned = 0;
-  if (veryStaleIds.length > 0) {
-    await redis
-      .pipeline()
-      .zrem(REDIS_KEYS.ridersLastSeen, ...veryStaleIds)
-      .zrem(REDIS_KEYS.ridersGeo, ...veryStaleIds)
-      .exec();
-    pruned = veryStaleIds.length;
-  }
-
+  const pruned = veryStaleIds.length ? await pruneSpatial(veryStaleIds, pruneCutoffMs) : 0;
   return { markedOffline, pruned };
 }
 

@@ -11,11 +11,13 @@ const paramsSchema = z.object({
 });
 
 const locationBodySchema = z.object({
-  lat: z.number().finite().min(-90).max(90),
+  lat: z.number().finite().min(-85.05112878).max(85.05112878),
   lng: z.number().finite().min(-180).max(180),
   heading: z.number().finite().min(0).max(360).optional(),
   speed_kmh: z.number().finite().min(0).max(200).optional(),
-  timestamp: z.union([z.string(), z.number().finite()]).optional(),
+  sequence: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  accuracy_m: z.number().finite().nonnegative().max(config.GPS_MAX_ACCURACY_M).optional(),
+  timestamp: z.union([z.string().datetime({ offset: true }), z.number().finite()]).optional(),
 });
 
 const locationResponseSchema = z.object({
@@ -64,6 +66,8 @@ export function registerLocationRoutes(app: FastifyInstance): void {
       lng: request.body.lng,
       heading: request.body.heading,
       speed_kmh: request.body.speed_kmh,
+      sequence: request.body.sequence,
+      accuracyM: request.body.accuracy_m,
       timestampMs: parseTimestampMs(request.body.timestamp),
     });
   });

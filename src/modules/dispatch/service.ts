@@ -1,3 +1,4 @@
+import { roadTimes, type RoadTimes } from './routing.js';
 import { redis } from '../../common/redis.js';
 import { dispatchWeights, rankRiders, type RiderStats } from './scoring.js';
 import { config } from '../../common/config.js';
@@ -25,6 +26,7 @@ interface OrderDispatchRow {
   status: OrderStatus;
   assigned_rider_id: string | null;
   dispatch_state: DispatchState;
+  ready_at: Date;
   pickup_lat: number;
   pickup_lng: number;
   dispatch_attempts: number;
@@ -41,6 +43,31 @@ interface OfferRow {
   expires_at: Date;
 }
 
+const riderStatsSql = `SELECT r.id, r.active_load, r.capacity, r.idle_since,
+           history.accepted, history.outcomes,
+           CASE WHEN r.active_load > 0 THEN (
+             SELECT json_agg(json_build_object(
+               'lat', CASE WHEN o.status = 'PICKED_UP' THEN o.dropoff_lat ELSE o.pickup_lat END,
+               'lng', CASE WHEN o.status = 'PICKED_UP' THEN o.dropoff_lng ELSE o.pickup_lng END,
+               'readyMs', CASE WHEN o.status = 'READY' THEN extract(epoch FROM o.ready_at)*1000 END))
+             FROM (
+               SELECT status, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, ready_at FROM orders
+               WHERE assigned_rider_id = r.id AND status IN ('READY','PICKED_UP')
+               UNION ALL
+               SELECT o.status, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, ready_at
+               FROM offers f JOIN orders o ON o.id = f.order_id
+               WHERE f.rider_id = r.id AND f.status = 'CREATED'
+             ) o
+           ) END AS stops
+         FROM riders r
+         CROSS JOIN LATERAL (
+           SELECT count(*)::int AS outcomes, (count(*) FILTER (WHERE status = 'ACCEPTED'))::int AS accepted
+           FROM (SELECT status FROM offers WHERE rider_id = r.id
+                 AND status IN ('ACCEPTED','DECLINED','EXPIRED') ORDER BY created_at DESC LIMIT 50) recent
+         ) history
+         WHERE r.id = ANY($1::uuid[]) AND r.active_load < r.capacity
+           AND NOT EXISTS (SELECT 1 FROM offers WHERE order_id = $2 AND rider_id = r.id AND attempt_round = $3)`;
+
 function pickRadiusKm(attempts: number): number {
   const steps = config.DISPATCH_RADIUS_STEPS_KM;
   const idx = Math.min(Math.floor(attempts / 2), steps.length - 1);
@@ -54,7 +81,7 @@ export async function processDispatchJob(orderId: string): Promise<{
 }> {
   // Unlocked pre-read just to query Redis GEO (re-verified inside transaction under row lock!)
   const preRes = await db.query<OrderDispatchRow>(
-    `SELECT id, status, assigned_rider_id, dispatch_state, pickup_lat, pickup_lng, dispatch_attempts, dispatch_round
+    `SELECT id, status, assigned_rider_id, dispatch_state, ready_at, pickup_lat, pickup_lng, dispatch_attempts, dispatch_round
      FROM orders
      WHERE id = $1 AND (next_dispatch_at IS NULL OR next_dispatch_at <= clock_timestamp())`,
     [orderId],
@@ -69,9 +96,23 @@ export async function processDispatchJob(orderId: string): Promise<{
   const searchKm = weighted ? Math.max(radiusKm, pickRadiusKm(pre.dispatch_attempts + 2)) : radiusKm;
   // Capacity and round exclusions live in PostgreSQL, so a fixed GEO count
   // can hide the first eligible rider behind stale or full riders.
-  const candidates = await findNearestOnlineRiders(pre.pickup_lat, pre.pickup_lng, searchKm, null);
+  let candidates = await findNearestOnlineRiders(pre.pickup_lat, pre.pickup_lng, searchKm, null);
 
-  const ids = candidates.map(c => c.riderId);
+  let ids = candidates.map(c => c.riderId);
+  let roads = new Map<string, RoadTimes>();
+  if (weighted && ids.length && config.OSRM_URL) {
+    const round = pre.dispatch_round + Number(pre.dispatch_state === 'ESCALATED');
+    const preview = await db.query<RiderStats>(riderStatsSql, [ids, orderId, round]);
+    roads = await roadTimes({ lat: pre.pickup_lat, lng: pre.pickup_lng }, candidates, preview.rows, radiusKm);
+    // Discard estimates for riders who moved during the network call.
+    const positions = new Map(candidates.map(r => [r.riderId, r]));
+    candidates = await findNearestOnlineRiders(pre.pickup_lat, pre.pickup_lng, searchKm, null);
+    for (const r of candidates) {
+      const old = positions.get(r.riderId);
+      if (old?.lat !== r.lat || old.lng !== r.lng) roads.delete(r.riderId);
+    }
+    ids = candidates.map(c => c.riderId);
+  }
   const sessions = new Map<string, number>();
   if (weighted && ids.length) {
     const starts = await redis.mget(ids.map(REDIS_KEYS.onlineSince));
@@ -81,7 +122,7 @@ export async function processDispatchJob(orderId: string): Promise<{
   // Lock the order first, then claim at most one rider in strategy order.
   const outcome = await withTransaction(async (tx) => {
     const orderRes = await tx.query<OrderDispatchRow>(
-      `SELECT id, status, assigned_rider_id, dispatch_state, pickup_lat, pickup_lng, dispatch_attempts, dispatch_round
+      `SELECT id, status, assigned_rider_id, dispatch_state, ready_at, pickup_lat, pickup_lng, dispatch_attempts, dispatch_round
        FROM orders
        WHERE id = $1 AND (next_dispatch_at IS NULL OR next_dispatch_at <= clock_timestamp())
        FOR UPDATE`,
@@ -107,6 +148,7 @@ export async function processDispatchJob(orderId: string): Promise<{
       FROM unnest($1::uuid[]) WITH ORDINALITY AS c(id, position)
       JOIN riders r ON r.id = c.id
       WHERE r.active_load < r.capacity
+        AND ($4::integer[] IS NULL OR r.active_load = ($4::integer[])[c.position])
         AND NOT EXISTS (
           SELECT 1 FROM offers f
           WHERE f.order_id = $2 AND f.rider_id = r.id AND f.attempt_round = $3
@@ -115,28 +157,14 @@ export async function processDispatchJob(orderId: string): Promise<{
     if (weighted && ids.length) {
       // One snapshot for all candidates. Score before locking any rider.
       const stats = await tx.query<RiderStats>(
-        `SELECT r.id, r.active_load, r.capacity, r.idle_since,
-           history.accepted, history.outcomes,
-           CASE WHEN r.active_load > 0 THEN (
-             SELECT json_agg(json_build_object(
-               'lat', CASE WHEN o.status = 'PICKED_UP' THEN o.dropoff_lat ELSE o.pickup_lat END,
-               'lng', CASE WHEN o.status = 'PICKED_UP' THEN o.dropoff_lng ELSE o.pickup_lng END))
-             FROM orders o WHERE o.assigned_rider_id = r.id AND o.status IN ('READY','PICKED_UP')
-           ) END AS stops
-         FROM riders r
-         CROSS JOIN LATERAL (
-           SELECT count(*)::int AS outcomes, (count(*) FILTER (WHERE status = 'ACCEPTED'))::int AS accepted
-           FROM (SELECT status FROM offers WHERE rider_id = r.id
-                 AND status IN ('ACCEPTED','DECLINED','EXPIRED') ORDER BY created_at DESC LIMIT 50) recent
-         ) history
-         WHERE r.id = ANY($1::uuid[]) AND r.active_load < r.capacity
-           AND NOT EXISTS (SELECT 1 FROM offers WHERE order_id = $2 AND rider_id = r.id AND attempt_round = $3)`,
+        riderStatsSql,
         [ids, orderId, round],
       );
-      ranked = rankRiders({ lat: order.pickup_lat, lng: order.pickup_lng }, candidates, stats.rows, sessions, radiusKm);
+      ranked = rankRiders({ lat: order.pickup_lat, lng: order.pickup_lng }, candidates, stats.rows, sessions, radiusKm,
+        Date.now(), roads, order.ready_at?.getTime());
     }
     const candidateIds = weighted ? ranked.map(r => r.id) : ids;
-    const params = [candidateIds, orderId, round];
+    const params = [candidateIds, orderId, round, weighted ? ranked.map(r => r.load) : null];
     const claimed = await tx.query<{ id: string; active_load: number; capacity: number }>(
       `SELECT r.id, r.active_load, r.capacity ${eligibility}
        ORDER BY c.position
@@ -173,7 +201,7 @@ export async function processDispatchJob(orderId: string): Promise<{
 
     const selected = ranked.find(r => r.id === chosen.riderId);
     const decision = {
-      strategy: config.DISPATCH_STRATEGY, version: 1, radiusKm, searchKm,
+      strategy: config.DISPATCH_STRATEGY, version: 2, radiusKm, searchKm,
       candidateCount: candidateIds.length, distanceKm: chosen.distanceKm,
       reservedLoadBefore: claimed.rows[0]!.active_load, capacity: claimed.rows[0]!.capacity,
       ...(selected && { selected, weights: dispatchWeights() }),

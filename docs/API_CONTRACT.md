@@ -132,8 +132,9 @@ Must include **`id`**, **`status`**, and **`total`** (exact brief requirement).
 ### 4.3 Riders, Locations & Offers
 
 #### `POST /api/riders/:id/location` (Roles: `rider` own `:id`, `admin`)
-- Body: `{ "lat": number (-90..90), "lng": number (-180..180), "heading"?: number (0..360), "speed_kmh"?: number (>=0), "timestamp"?: string|number }`
-- Action: Single Redis pipeline (`GEOADD riders:geo`, `ZADD riders:last_seen`, `HSET rider:pos:{id}`, `EXPIRE`), check active assigned orders for this rider, recompute ETA, publish `location` event to each active order's tracking channel/stream.
+- Example body `{ "lat": 28.6139, "lng": 77.209, "heading": 90, "speed_kmh": 25, "sequence": 42, "accuracy_m": 8 }`. Only latitude and longitude are required initially. Redis GEO supports latitudes within ±85.05112878 and longitude within ±180. Heading ranges from 0 to 360.
+- Optional `timestamp` accepts ISO 8601 with timezone or Unix seconds or milliseconds. Omit it for server receipt time. Explicit timestamps must increase. Once a sequence is sent, continue sending increasing nonnegative safe integers until heartbeat expiry.
+- Invalid fixes yield HTTP 400. See [GPS thresholds](DISPATCH_ROADMAP.md#phase-7--geospatial-intelligence). A single Redis script validates each fix and updates position, heartbeat and spatial indexes. Only accepted fixes trigger ETA, history and tracking work.
 - `200`: `{ "rider_id": "uuid", "status": "OK", "online": true, "active_orders_updated": 1 }`
 - Errors: `400`, `401`, `403 FORBIDDEN`.
 

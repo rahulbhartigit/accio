@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { db } from '../../src/common/db.js';
-import { redis } from '../../src/common/redis.js';
+import { pruneSpatial } from '../../src/modules/locations/spatial.js';
 
 describe('Eval actor hook (ENABLE_EVAL_ENDPOINTS flag)', () => {
   const createdUserIds: string[] = [];
@@ -9,8 +9,7 @@ describe('Eval actor hook (ENABLE_EVAL_ENDPOINTS flag)', () => {
   afterAll(async () => {
     if (createdUserIds.length > 0) {
       await db.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [createdUserIds]);
-      await redis.zrem('riders:geo', ...createdUserIds);
-      await redis.zrem('riders:last_seen', ...createdUserIds);
+      await pruneSpatial(createdUserIds, Number.MAX_SAFE_INTEGER);
     }
   });
 
