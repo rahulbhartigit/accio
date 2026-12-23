@@ -9,6 +9,7 @@ export function createWindow(run: (ids:string[]) => Promise<void>, concurrency: 
   let timer: NodeJS.Timeout | undefined;
   let last = -Infinity;
   let start = 0;
+  let pressure = 0;
   const flush = () => {
     clearTimeout(timer);
     const group = pending;
@@ -27,10 +28,16 @@ export function createWindow(run: (ids:string[]) => Promise<void>, concurrency: 
       if (!pending.length) start = now;
       pending.push({id,resolve,reject});
       const busy = pending.length > 1 || now-last < windowMs;
+      // Recent closely spaced arrivals grow the budget. A lull resets it.
+      const gap = now-last;
+      pressure = gap >= windowMs ? 0 : gap < 40 ? Math.min(6,pressure+1) : Math.max(0,pressure-1);
+      const budget = config.DISPATCH_ADAPTIVE_BATCH
+        ? Math.min(windowMs, 5 * 2 ** pressure)
+        : busy ? windowMs : 10;
       last = now;
       clearTimeout(timer);
       if (pending.length >= limit) flush();
-      else timer = setTimeout(flush,busy ? Math.max(0,start+windowMs-now) : 10);
+      else timer = setTimeout(flush,Math.max(0,start+budget-now));
     });
   }
   return { submit, flush };

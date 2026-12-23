@@ -35,12 +35,14 @@ redis.call('EXPIRE',KEYS[1],ARGV[6])
 redis.call('HSET',KEYS[2],'version',ARGV[1],'id',ARGV[2])
 redis.call('EXPIRE',KEYS[2],ARGV[6])
 redis.call('PUBLISH',KEYS[3],cjson.encode({id=id,event=ARGV[3],data=cjson.decode(ARGV[4])}))
+if ARGV[7] ~= '' then redis.call('PUBLISH',ARGV[7],'{}') end
 return 1`;
 
 async function deliver(row: Entry) {
   const { order_id: orderId, kind, payload, version, id } = row;
   await redis.eval(publish, 3, streamKey(orderId), 'track:published:' + orderId, channelKey(orderId),
-    version, id, kind, JSON.stringify({ ...payload, event_id: id, version }), STREAM_MAX_LEN, STREAM_TTL_SECONDS);
+    version, id, kind, JSON.stringify({ ...payload, event_id: id, version }), STREAM_MAX_LEN, STREAM_TTL_SECONDS,
+    kind === 'offer' && payload.rider_id ? channelKey('inbox:'+payload.rider_id) : '');
   // Queue IDs are deterministic. A replay after job completion still has to
   // pass the worker's order, deadline and active-offer checks.
   if (kind === 'status' && payload.status === 'READY' && payload.dispatch_state === 'SEARCHING' && (!payload.reason || payload.reason === 'RIDER_OFFLINE_BEFORE_PICKUP')) {

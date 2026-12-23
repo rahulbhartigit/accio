@@ -290,3 +290,17 @@ Returns HTTP 200 with `{ "alerts": [ { "order_id": "uuid", "rider_id": "uuid", "
 **GET /api/admin/orders/{id}/decisions**
 
 Supply a UUID. Returns offers in creation order with status, round, timestamp and allowlisted allocation details including matching strategy, candidate count, score factors, ETA source and load when recorded. Legacy fields can be absent. No offers or unknown order returns an empty array. Does not expose rider IDs, exact locations, arbitrary decision JSON or attempts that produced no offer.
+
+## Rider offer stream
+
+`GET /api/riders/:id/offers/stream` requires the matching rider's bearer JWT. Other riders, customers, restaurants and admins cannot subscribe. Missing credentials return 401, wrong role or owner returns 403 and the shared per-user and process SSE limits return 429. Use a streaming HTTP client with Authorization header support. Query tokens are not accepted.
+
+The response is `text/event-stream`. Replace the local inbox on each `offers` frame. An empty list clears it.
+
+```text
+event: offers
+data: {"offers":[{"offer_id":"b1c702d6-b5ee-42c6-b722-53c456debc4c","order_id":"f5713907-f3bc-48dc-9a19-42299630be65"}]}
+
+```
+
+Open the subscription before fetching any other state. Every new connection receives the current unexpired offers, including an empty snapshot. This stream represents current state and has no replay cursor. Unchanged snapshots produce a comment heartbeat. On disconnect reconnect with a valid token or poll `GET /api/riders/:id/offers`. Deduplicate by offer UUID. Accept or decline through the existing POST endpoints. A notification never extends a deadline or guarantees the offer is still valid.

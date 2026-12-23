@@ -64,6 +64,9 @@ describe('M0 walking skeleton (real Postgres and Redis)', () => {
     }));
     expect(webhook.requestBody.content['application/json'].schema.required).toContain('data');
     expect(webhook.responses['200'].content['application/json'].schema.properties.status.enum).toContain('duplicate');
+    const inbox = paths['/api/riders/{id}/offers/stream'].get;
+    expect(inbox.security).toEqual([{ BearerAuth: [] }]);
+    expect(inbox.responses['200'].content['text/event-stream']).toBeDefined();
     const track = paths['/api/orders/{id}/track'].get;
     expect(track.security).toEqual([{ BearerAuth: [] }, { TrackingToken: [] }]);
     expect(track.parameters).toContainEqual(expect.objectContaining({ name: 'Last-Event-ID', in: 'header' }));

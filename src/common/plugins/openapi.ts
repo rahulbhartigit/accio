@@ -53,6 +53,12 @@ function documentOperation(path: string, operation: OpenAPIV3.OperationObject) {
       description: 'Use t=<Unix seconds>,v1=<hex HMAC-SHA256> over the timestamp, a dot and the exact JSON request bytes.',
     });
   }
+  if (path === '/api/riders/{id}/offers/stream') {
+    operation.responses['200'] = {
+      description: 'Rider-only SSE. Each offers event replaces the inbox. Reconnect for a fresh snapshot.',
+      content: { 'text/event-stream': {schema:{type:'string'}, example:'event: offers\ndata: {"offers":[]}\n\n'} },
+    };
+  }
   if (tracking) {
     operation.security = [{ BearerAuth: [] }, { TrackingToken: [] }];
     parameters.push({

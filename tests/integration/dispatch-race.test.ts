@@ -1,3 +1,4 @@
+import { trackingHub } from '../../src/modules/tracking/hub.js';
 import { checkInvariants, gpsKey } from '../../src/modules/operations/health.js';
 import { enqueueDispatchOrder } from '../../src/modules/dispatch/queues.js';
 import { zoneFor, queueName } from '../../src/modules/dispatch/partitions.js';
@@ -29,7 +30,7 @@ describe('G1 Dispatch correctness & race tests', () => {
 
   beforeAll(async () => {
     app = await buildApp();
-    await app.ready();
+    await app.listen({host:'127.0.0.1',port:0});
   });
 
   afterAll(async () => {
@@ -926,6 +927,65 @@ describe('G1 Dispatch correctness & race tests', () => {
     await processDispatchBatch(ids);
     expect((await processDispatchJob(ids[0]!)).kind).toBe('DONE');
     expect((await db.query('SELECT id FROM offers WHERE order_id=ANY($1::uuid[])',[ids])).rowCount).toBe(0);
+  });
+
+  it('limits live offer inboxes to the authenticated rider', async () => {
+    const z=await zone(-34);
+    const owner=await z.rider();
+    const other=await z.rider();
+    const url='/api/riders/'+owner.id+'/offers/stream';
+    expect((await app.inject(url)).statusCode).toBe(401);
+    for (const actor of [z.cust,z.rest,other]) {
+      const response=await app.inject({url,headers:{authorization:'Bearer '+actor.token}});
+      expect(response.statusCode).toBe(403);
+    }
+  });
+
+  it('pushes fresh inboxes after creation, reconnect, acceptance and cancellation',async () => {
+    const z=await zone(-35);
+    const owner=await z.rider(0,2);
+    const base=app.listeningOrigin;
+    const url=base+'/api/riders/'+owner.id+'/offers/stream';
+    const connect=async () => {
+      const res=await fetch(url,{headers:{authorization:'Bearer '+owner.token,connection:'close'},signal:AbortSignal.timeout(6000)});
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toContain('text/event-stream');
+      const reader=res.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let pending='';
+      const inbox=async () => {
+        while (!pending.includes('\n\n')) {
+          const {done,value}=await reader.read();
+          if(done) throw new Error('Stream closed early');
+          pending+=value;
+        }
+        const end=pending.indexOf('\n\n');
+        const frame=pending.slice(0,end);
+        pending=pending.slice(end+2);
+        expect(frame).toMatch(/^event: offers\ndata: /);
+        return JSON.parse(frame.split('data: ')[1]!);
+      };
+      return {inbox,close:()=>reader.cancel()};
+    };
+    const first=await connect();
+    const id=await z.ready();
+    let offer;
+    try {
+      expect(await first.inbox()).toEqual({offers:[]});
+      offer=await processDispatchJob(id);
+      expect(await first.inbox()).toEqual({offers:[{order_id:id,offer_id:offer.offerId}]});
+    } finally { await first.close(); }
+    const resumed=await connect();
+    try {
+      expect(await resumed.inbox()).toEqual({offers:[{order_id:id,offer_id:offer.offerId}]});
+      await acceptOffer(owner.id,offer.offerId!);
+      expect(await resumed.inbox()).toEqual({offers:[]});
+      const second=await z.ready();
+      const created=await processDispatchJob(second);
+      expect(await resumed.inbox()).toEqual({offers:[{order_id:second,offer_id:created.offerId}]});
+      await transitionOrderStatus(second,'CANCELLED',z.rest.id,'restaurant','test');
+      expect(await resumed.inbox()).toEqual({offers:[]});
+    } finally { await resumed.close(); }
+    await vi.waitFor(()=>expect(trackingHub.getUserClientCount(owner.id)).toBe(0));
   });
 
   describe('Phase 10 operations', () => {

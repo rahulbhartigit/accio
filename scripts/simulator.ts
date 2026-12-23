@@ -15,6 +15,7 @@ const { values } = parseArgs({
     'webhook-secret': { type: 'string' },
     'burst-size': { type: 'string', default: '1' },
     seed: { type: 'string' },
+    'stream-offers': { type: 'boolean' },
     'verify-db': { type: 'boolean' },
   },
 });
@@ -22,6 +23,7 @@ const { values } = parseArgs({
 try {
   const count = z.coerce.number().int().positive();
   const options = {
+    streamOffers: !!values['stream-offers'],
     baseUrl: z.string().url().parse(values['base-url']).replace(/\/$/, ''),
     ...(values.seed !== undefined && { seed: z.coerce.number().int().parse(values.seed) }),
     orders: count.parse(values.orders),

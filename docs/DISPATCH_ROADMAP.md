@@ -1,6 +1,6 @@
-# Dispatch implementation plan, phases 6–10
+# Dispatch implementation plan, phases 6–11
 
-The original [hackathon roadmap](ROADMAP.md) covers the initial backend. This plan extends that work. Phases 6–10 are implemented. The baseline remains available for evaluation and rollback.
+The original [hackathon roadmap](ROADMAP.md) covers the initial backend. This plan extends that work. Phases 6–11 are implemented. The baseline remains available for evaluation and rollback.
 
 ## Phase 6 — Intelligent allocation
 
@@ -95,7 +95,7 @@ Implemented in migration 006 and the worker. Run `docker compose up -d --build a
 
 ### Matching windows
 
-The default weighted strategy uses worker-local windows. A cold arrival waits 10 ms for a second order. During bursts the window closes at `DISPATCH_BATCH_WINDOW_MS` (250 by default, 250–500 allowed) or when the group fills. Its limit is the smaller of worker concurrency and 32. Each BullMQ job remains active until the group finishes. A singleton uses greedy dispatch. Set `DISPATCH_BATCH_ENABLED=false` to bypass grouping. Concurrency one and `nearest_available` also bypass grouping.
+Phase 10 and earlier use the following timing. [Phase 11](#adaptive-matching) makes the window adaptive by default. The weighted strategy uses worker-local windows. A cold arrival waits 10 ms for a second order. During bursts the window closes at `DISPATCH_BATCH_WINDOW_MS` (250 by default, 250–500 allowed) or when the group fills. Its limit is the smaller of worker concurrency and 32. Each BullMQ job remains active until the group finishes. A singleton uses greedy dispatch. Set `DISPATCH_BATCH_ENABLED=false` to bypass grouping. Concurrency one and `nearest_available` also bypass grouping.
 
 1. Deduplicate order IDs. Preview only paid, due, unassigned READY orders without a live offer. Read fresh positions, previous offers, workload and route estimates with the Phase 7 search and filters.
 2. Build a flow graph with one unit per order and one outlet per free rider slot. Repeated shortest augmenting paths can move an earlier match onto an alternate rider. Maximize the number of matches in the preview graph, then minimize total cost. Costs use the Phase 6 score and priority tiers, prefer complete road estimates, and add 20 units per extra slot. Every full 30 seconds waiting reduces order cost by 100 to favor aging orders under scarcity.
@@ -124,3 +124,42 @@ Phase 10 adds the [operations API](API_CONTRACT.md#dispatch-operations) and a ma
 - To change the queue layout, pause intake, drain old jobs including delayed retries, stop old producers and consumers, then deploy the new configuration together. Confirm coverage with a paid test order in each partition and verify the dashboard shows no growing backlog. To revert, follow the same procedure with one zone and the original city. Jobs already in old queues do not migrate automatically.
 - Each sweep checks live commitments and accepted offers against order and rider records. Any duplicate, over-capacity rider or load mismatch produces an error log and a Redis stream entry in `ops:incidents:<city>` (approximate max length 100). Route these logs to on-call monitoring. No external pager is configured. Persistent problems repeat each sweep. Investigate before resuming affected dispatch. Checks sample committed state and cannot detect violations that disappear between sweeps.
 - Keep Redis Streams and Postgres for now. Revisit Kafka if consumers fall behind retention, replay needs outgrow the existing history window or sustained ingest exceeds the history flusher. The benchmark does not establish a maximum throughput or long-term retention guarantee.
+
+## Phase 11 — Faster rider notification and load testing
+
+See [paired results and limitations](PHASE11_BENCHMARK.md) and the [rider stream contract](API_CONTRACT.md#rider-offer-stream).
+
+### Rider notifications
+
+The outbox relay atomically publishes a rider-specific Redis invalidation with its existing deduplicated tracking publication. No GPS or offer details travel in the invalidation. The API subscribes before reading Postgres and coalesces concurrent refreshes. Creation, acceptance, decline, expiry and cancellation trigger refreshes. A periodic read reconciles missed notifications and expiry. Only changed snapshots carry a body after the initial frame. Stream connections share the existing subscription hub and SSE limits. A slow reader is disconnected on backpressure. Token expiry is checked before each write. At the default heartbeat, 1,500 steady connections add roughly 100 inbox reads per second even without changes. Measure this before scaling out.
+
+Deploy API and workers together to receive prompt invalidations. Old clients can continue polling. The simulator opts into push with `--stream-offers` and falls back to 1.5-second polling after disconnect, a failed handshake or a stalled feed. A 10-second opening timeout and 22-second idle timeout assume the default 15-second heartbeat. Check `stream_fallbacks` before comparing results.
+
+### Adaptive matching
+
+Each worker queue tracks consecutive interarrival gaps. A gap at least as long as `DISPATCH_BATCH_WINDOW_MS` resets pressure. Gaps below 40 ms raise it one level and other gaps lower it one. Levels 0 through 6 give a budget of 5, 10, 20, 40, 80, 160 or 320 ms, capped by the configured window (250 ms default). The deadline is anchored to the first job. Full batches flush immediately. Very small budgets can reduce the number of orders matched together. Compare offer coverage under scarcity before raising or lowering the cap.
+
+Set `DISPATCH_ADAPTIVE_BATCH=false` to restore Phase 10 timing. `DISPATCH_BATCH_ENABLED=false`, distance-only ranking or one slot bypasses the window. Worker shutdown now waits for an in-flight sweep before releasing database connections.
+
+### Local driving times
+
+The worker uses the OSRM Table API on the existing shortlist. When waypoint distances are present, a snap beyond `OSRM_MAX_SNAP_METERS` (200 m by default) invalidates the affected estimate. A missing leg, unavailable service or invalid response retains distance-based fallback. Road durations represent the configured driving profile without live traffic.
+
+For a repeatable small test, download [Monaco from Geofabrik](https://download.geofabrik.de/europe/monaco.html) (map data © OpenStreetMap contributors, [ODbL](https://www.openstreetmap.org/copyright)). Build the graph from a local extract and run the optional test.
+
+```sh
+sh scripts/prepare-osrm.sh /path/to/monaco-latest.osm.pbf
+docker compose -p tomato-osrm -f compose.osrm.yml up -d
+npm run test:osrm
+docker compose -p tomato-osrm -f compose.osrm.yml down
+```
+
+The graph lives in ignored `.osrm/` by default. Use a fresh directory to replace it. For the actual fleet, use an extract covering the pickup, rider and dropoff region including boundary roads. The example graph cannot route Delhi. The following starts the worker with the internal URL `http://osrm:5000`. Stop the standalone test server first to free port 5001.
+
+```sh
+export OSRM_DATA_DIR="$PWD/.osrm/region"
+sh scripts/prepare-osrm.sh /path/to/region.osm.pbf
+docker compose -f docker-compose.yml -f compose.osrm.yml -f compose.routing.yml up -d --build --wait
+```
+
+The host endpoint is loopback-only on port 5001. Keep graph directories outside Git and Docker build contexts. For an external trusted OSRM server set `OSRM_URL` on the worker instead. Omit the overlays and leave the URL empty to run without routing. No production coordinates were sent to a hosted provider in these tests.

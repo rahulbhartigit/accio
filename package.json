@@ -19,6 +19,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:osrm": "TEST_MONACO_OSRM=true vitest run tests/integration/osrm.test.ts",
     "smoke": "sh scripts/smoke.sh",
     "test:services": "docker compose -f compose.test.yml up -d --wait && DATABASE_URL=postgresql://tomato:tomato@127.0.0.1:55432/tomato_test DOTENV_CONFIG_PATH=/dev/null npm run migrate",
     "test:stop": "docker compose -f compose.test.yml down",
@@ -30,6 +31,8 @@
     "benchmark:phase9": "sh scripts/benchmark-dispatch.sh phase9",
     "benchmark:matching": "sh scripts/benchmark-recovery.sh matching",
     "benchmark:zones": "sh scripts/benchmark-recovery.sh zones",
+    "benchmark:phase11": "sh scripts/benchmark-dispatch.sh phase11",
+    "benchmark:stress": "sh scripts/benchmark-recovery.sh stress",
     "benchmark:phase10": "sh scripts/benchmark-dispatch.sh phase10"
   },
   "dependencies": {

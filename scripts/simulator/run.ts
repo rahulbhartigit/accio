@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { DatabaseCheck, TrackingSample } from './checks.js';
 
 export interface Options {
+  streamOffers?: boolean;
   baseUrl: string;
   orders: number;
   riders: number;
@@ -123,6 +124,7 @@ export async function runSimulation(args: Options) {
   let doubles = 0;
   let overCapacity = 0;
   let foreignOffers = 0;
+  let streamFallbacks = 0;
 
   async function transition(id: string, token: string, status: string) {
     return json(status, `/api/orders/${id}/status`, token,
@@ -179,8 +181,47 @@ export async function runSimulation(args: Options) {
 
     async function poll() {
       const inbox = await json('offers', path + '/offers', r.token, offers, { method: 'GET' });
-      if (!inbox) return;
+      if (inbox) await consume(inbox);
+    }
+
+    async function listen() {
+      requests.offerStream = (requests.offerStream ?? 0)+1;
+      const stalled = new AbortController();
+      let watchdog = setTimeout(()=>stalled.abort(),10_000);
+      try {
+        const response = await request(path+'/offers/stream',{
+          headers:{authorization:'Bearer '+r.token}, signal:AbortSignal.any([stop.signal,stalled.signal]),
+        },200);
+        if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
+          throw new Error('Invalid offer stream');
+        }
+        let buffer = '';
+        for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+          clearTimeout(watchdog);
+          watchdog=setTimeout(()=>stalled.abort(),22_000);
+          const frames = (buffer+chunk).split(/\r?\n\r?\n/);
+          buffer = frames.pop()!;
+          for (const frame of frames) {
+            const data = frame.split(/\r?\n/).find(line => line.startsWith('data:'));
+            if (data) await consume(offers.parse(JSON.parse(data.slice(5))));
+          }
+        }
+      } catch {
+        if (stop.signal.aborted) return;
+      } finally {
+        clearTimeout(watchdog);
+        stalled.abort();
+      }
+      if (!stop.signal.aborted) {
+        streamFallbacks++;
+        await periodic(stop.signal,1500,0,poll);
+      }
+    }
+
+    const seen = new Set<string>();
+    async function consume(inbox:z.infer<typeof offers>) {
       for (const { offer_id, order_id } of inbox.offers) {
+        if (seen.has(offer_id)) continue;
         const placed = created.get(order_id);
         if (!placed) {
           foreignOffers++;
@@ -189,6 +230,7 @@ export async function runSimulation(args: Options) {
         const accepted = await json('accept', `${path}/offers/${offer_id}/accept`, r.token,
           z.object({ assigned_rider_id: z.literal(r.id), order_id: z.literal(order_id), status: z.literal('ACCEPTED') }));
         if (!accepted) continue;
+        seen.add(offer_id);
         const previous = assigned.get(order_id);
         if (previous) {
           if (previous !== r.id) doubles++;
@@ -228,7 +270,7 @@ export async function runSimulation(args: Options) {
 
     const fraction = index / riders.length;
     jobs.push(periodic(stop.signal, 5000, fraction * 5000, move));
-    jobs.push(periodic(stop.signal, 1500, fraction * 1500, poll));
+    jobs.push(args.streamOffers ? listen() : periodic(stop.signal, 1500, fraction * 1500, poll));
   }
 
   let reconciliation: Awaited<ReturnType<DatabaseCheck['finish']>> | null = null;
@@ -269,7 +311,7 @@ export async function runSimulation(args: Options) {
     created.size === args.orders && paid === args.orders && ready.size === args.orders &&
     latencies.length === args.orders && delivered === args.orders && sample.passed && (reconciliation?.passed ?? !database);
   return {
-    passed, requested_orders: args.orders, created_orders: created.size, paid_orders: paid, ready_orders: ready.size,
+    passed, stream_fallbacks:streamFallbacks, requested_orders: args.orders, created_orders: created.size, paid_orders: paid, ready_orders: ready.size,
     assigned_orders: assigned.size, delivered_orders: delivered, unassigned_orders: unassigned,
     undelivered_orders: created.size - delivered, assignment_latency_ms: {
       p50: percentile(50), p95: percentile(95), p99: percentile(99), max: percentile(100),

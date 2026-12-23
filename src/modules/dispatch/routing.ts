@@ -34,7 +34,7 @@ export async function roadTimes(pickup: LatLng, candidates: CandidateRider[], st
   for (const rider of shortlist) {
     const stops = (rows.get(rider.riderId)!.stops ?? []).map(point);
     const origin = point(rider);
-    const key = [config.OSRM_URL, origin, destination, ...stops].join('|');
+    const key = [config.OSRM_URL, config.OSRM_MAX_SNAP_METERS, origin, destination, ...stops].join('|');
     const hit = cache.get(key);
     if (hit && hit.expires > Date.now()) {
       result.set(rider.riderId, hit.value);
@@ -55,10 +55,23 @@ export async function roadTimes(pickup: LatLng, candidates: CandidateRider[], st
   try {
     const response = await fetch(url, { signal: AbortSignal.timeout(config.OSRM_TIMEOUT_MS), redirect: 'error' });
     if (!response.ok) return result;
-    const body = await response.json() as { code: string; durations: unknown[][] };
+    type Waypoint = { distance: number };
+    const body = await response.json() as {
+      code: string; durations: unknown[][]; sources?: Waypoint[]; destinations?: Waypoint[];
+    };
     if (body.code !== 'Ok' || !Array.isArray(body.durations)) return result;
     const minutes = (from: string, to: string) => {
-      const seconds = body.durations[sources.indexOf(from)]?.[targets.indexOf(to)];
+      const i = sources.indexOf(from);
+      const j = targets.indexOf(to);
+      // A graph for another region may snap a rider hundreds of km to its boundary.
+      // Some table providers omit both waypoint arrays.
+      if (body.sources !== undefined || body.destinations !== undefined) {
+        for (const distance of [body.sources?.[i]?.distance,body.destinations?.[j]?.distance]) {
+          if (typeof distance !== 'number' || !Number.isFinite(distance) ||
+              distance < 0 || distance > config.OSRM_MAX_SNAP_METERS) return NaN;
+        }
+      }
+      const seconds = body.durations[i]?.[j];
       return typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 ? seconds / 60 : NaN;
     };
     for (const p of pending) {

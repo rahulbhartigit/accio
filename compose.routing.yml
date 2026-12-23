@@ -1,0 +1,8 @@
+# Add after docker-compose.yml to use the local graph inside the worker.
+services:
+  worker:
+    environment:
+      OSRM_URL: http://osrm:5000
+    depends_on:
+      osrm:
+        condition: service_started

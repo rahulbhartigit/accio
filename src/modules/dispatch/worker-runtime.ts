@@ -51,16 +51,15 @@ export function startDispatchWorkers(options?: {
     console.error('offer-timeout job failed', { jobId: job?.id, offerId: job?.data?.offerId, err: err.message });
   });
 
-  let sweeping = false;
+  let sweeping: Promise<unknown> | undefined;
   let sweepTimer: ReturnType<typeof setInterval> | null = null;
   if (enableSweeper) {
     sweepTimer = setInterval(() => {
       if (sweeping) return;
-      sweeping = true;
-      runSweeperTick()
+      sweeping = runSweeperTick()
         .catch((error) => console.error('Sweeper tick failed', error))
         .finally(() => {
-          sweeping = false;
+          sweeping = undefined;
         });
     }, sweeperIntervalMs);
     sweepTimer.unref?.();
@@ -73,7 +72,7 @@ export function startDispatchWorkers(options?: {
         sweepTimer = null;
       }
       for (const {batches} of dispatch) batches.flush();
-      await Promise.allSettled([...dispatch.map(({worker}) => worker.close()), timeoutWorker.close()]);
+      await Promise.allSettled([...dispatch.map(({worker}) => worker.close()), timeoutWorker.close(), sweeping]);
     },
   };
 }

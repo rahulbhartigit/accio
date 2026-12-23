@@ -1,3 +1,4 @@
+import { registerOfferStream } from './inbox.js';
 import { db } from '../../common/db.js';
 import type { FastifyInstance } from 'fastify';
 import { type ZodTypeProvider } from 'fastify-type-provider-zod';
@@ -37,6 +38,7 @@ const declineResponseSchema = z.object({
 });
 
 export function registerDispatchRoutes(app: FastifyInstance): void {
+  registerOfferStream(app);
   const typed = app.withTypeProvider<ZodTypeProvider>();
 
   typed.get('/api/admin/delivery-alerts', {

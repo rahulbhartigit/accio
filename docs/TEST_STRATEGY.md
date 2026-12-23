@@ -1,5 +1,7 @@
 # Test Strategy — Tomato Live
 
+For Phase 11, follow the [Monaco setup](DISPATCH_ROADMAP.md#local-driving-times) and run `TEST_MONACO_OSRM=true npm test` with test services running. The default suite skips the optional graph test. The [benchmark report](PHASE11_BENCHMARK.md) distinguishes end-to-end delivery tests from first-pass capacity checks.
+
 See the [verified dependency baseline](PROJECT_REVIEW.md#verified-locally). Run `npm ci`, `npm audit --omit=dev` and `npm audit` before the suite. Use the locked Vitest 5 and Vite 8 pair on Node 22.12+ in the 22 series.
 
 Runner: **Vitest 5** (fast TypeScript native execution, parallel control, clean assertions).

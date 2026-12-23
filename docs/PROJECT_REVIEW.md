@@ -1,5 +1,7 @@
 # Tomato Live project review after Phase 10
 
+Update after this review — [Phase 11](PHASE11_BENCHMARK.md) tested a local Monaco graph, steady and burst SSE clients and first-pass overload. Live traffic, production-region accuracy and sustained failover still need separate validation.
+
 ## Verified locally
 
 Phase 10 is commit `4c57ffd`. Dispatch, recovery, tracking, payments, support, admin operations and the simulator have local regression coverage. The [requirements matrix](REQUIREMENTS_MATRIX.md) maps the brief to that evidence. Public deployment, repository visibility, real provider credentials and production data recovery were outside this verification.

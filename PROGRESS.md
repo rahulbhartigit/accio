@@ -1,5 +1,7 @@
 # Stage 2 Progress
 
+Phase 11 adds rider SSE inboxes, adaptive matching windows, locally hosted road routing and overload benchmarks. [Measurements against Phase 10](docs/PHASE11_BENCHMARK.md) cover steady and burst traffic and first-pass reservations up to 10,000 orders. All 152 tests passed with the optional Monaco graph.
+
 Phase 10 committed as `4c57ffd`. The [post-phase review](docs/PROJECT_REVIEW.md) records zero npm audit findings after dependency upgrades, 145 passing tests and remaining deployment work.
 
 Phase 6 adds [weighted allocation](docs/DISPATCH_ROADMAP.md), migration 004, scoring and dispatch race tests, and a [paired benchmark](docs/DISPATCH_BENCHMARK.md). Phase 7 adds atomic GPS validation, H3 search, OSRM estimates, combined-trip limits and a [paired benchmark](docs/PHASE7_BENCHMARK.md). Phase 8 adds migration 005, durable dispatch events, dropout handling and GPS recovery. See [recovery results](docs/PHASE8_BENCHMARK.md). Phase 9 adds migration 006, min-cost matching, preparation previews, shortage estimates and simulated points. See [Phase 9 results](docs/PHASE9_BENCHMARK.md). Phase 10 is planned.

@@ -50,7 +50,40 @@ describe('capacitated min-cost matching', () => {
 });
 
 describe('adaptive worker windows', () => {
-  it('keeps isolated arrivals fast and bounds a busy window from its first job', async () => {
+  it('grows the budget during a burst then resets it after a lull',async () => {
+    vi.useFakeTimers();
+    const run = vi.fn(async (_ids:string[]) => {});
+    const window = createWindow(run,8);
+    const first = window.submit('cold');
+    await vi.advanceTimersByTimeAsync(5);
+    await first;
+    const burst = ['a','b','c'].map(id=>window.submit(id));
+    await vi.advanceTimersByTimeAsync(39);
+    expect(run).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await Promise.all(burst);
+    expect(run).toHaveBeenLastCalledWith(['a','b','c']);
+    await vi.advanceTimersByTimeAsync(300);
+    const isolated = window.submit('next');
+    await vi.advanceTimersByTimeAsync(5);
+    await isolated;
+    expect(run).toHaveBeenLastCalledWith(['next']);
+  });
+
+  it('never extends a crowded window beyond its first job deadline',async () => {
+    vi.useFakeTimers();
+    const run = vi.fn(async (_ids:string[]) => {});
+    const window = createWindow(run,8);
+    const jobs = Array.from({length:7},(_,i)=>window.submit(String(i)));
+    await vi.advanceTimersByTimeAsync(249);
+    expect(run).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await Promise.all(jobs);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains Phase 10 timing when adaptive mode is disabled', async () => {
+    config.DISPATCH_ADAPTIVE_BATCH=false;
     vi.useFakeTimers();
     const run = vi.fn(async (_ids:string[]) => {});
     const window = createWindow(run,8);

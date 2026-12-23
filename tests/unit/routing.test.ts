@@ -64,3 +64,16 @@ it.each(['timeout','malformed','unavailable','null'])('falls back to distance on
   expect(roads.size).toBe(0);
   expect(rankRiders(pickup,riders,stats,new Map(),3,now,roads)[0]).toMatchObject({id:'1',source:'distance'});
 });
+
+it('excludes remote snaps individually and rejects a pickup outside the graph',async () => {
+  config.OSRM_URL='http://snap.test';
+  const table = (pickupDistance:number) => Response.json({
+    code:'Ok',durations:[[0],[1],[120],[60]],
+    sources:[0,201,30,500].map(distance=>({distance})),destinations:[{distance:pickupDistance}],
+  });
+  vi.stubGlobal('fetch',async ()=>table(10));
+  expect([...(await route()).keys()]).toEqual(['2']);
+  config.OSRM_URL='http://pickup.test';
+  vi.stubGlobal('fetch',async ()=>table(201));
+  expect((await route()).size).toBe(0);
+});

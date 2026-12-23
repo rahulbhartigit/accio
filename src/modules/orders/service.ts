@@ -331,6 +331,7 @@ export async function transitionOrderStatus(
 
       const ridersToDecrement = new Set<string>();
       const offerIdsToCancel: string[] = [];
+      const cancelledRiders = new Map<string,string>();
 
       if (toStatus === 'DELIVERED' || toStatus === 'CANCELLED') {
         // Discover candidate rider IDs without locking offers first
@@ -362,6 +363,7 @@ export async function transitionOrderStatus(
               return { retry: true as const };
             }
             offerIdsToCancel.push(offer.id);
+            cancelledRiders.set(offer.id,offer.rider_id);
             ridersToDecrement.add(offer.rider_id);
           }
         }
@@ -428,7 +430,7 @@ export async function transitionOrderStatus(
         rider_id: updated.assigned_rider_id, eta_minutes: updated.eta_minutes,
       });
       for (const offerId of offerIdsToCancel) {
-        await stageEvent(tx, orderId, 'offer', { offer_id: offerId, status: 'CANCELLED' });
+        await stageEvent(tx, orderId, 'offer', { offer_id: offerId, rider_id: cancelledRiders.get(offerId), status: 'CANCELLED' });
       }
 
       await tx.query(

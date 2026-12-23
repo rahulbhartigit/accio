@@ -26,6 +26,14 @@ if [ "${1:-}" = zones ]; then
   fixture=zones
   export DISPATCH_ZONES=2 H3_ENABLED=true DISPATCH_BATCH_ENABLED=true DISPATCH_STRATEGY=weighted_greedy OSRM_URL=''
 fi
+if [ "${1:-}" = stress ]; then
+  ref=4c57ffd
+  prior=phase10
+  current=phase11
+  fixture=stress
+  export DISPATCH_ZONES=1 H3_ENABLED=true DISPATCH_BATCH_ENABLED=true DISPATCH_STRATEGY=weighted_greedy OSRM_URL=''
+  export OFFER_TTL_SECONDS=3600 RIDER_OFFLINE_THRESHOLD_SECONDS=3600 DISPATCH_ADAPTIVE_BATCH=true
+fi
 sh scripts/prepare-baseline.sh "$ref" "$baseline"
 for phase in "$prior" "$current"; do
   root=$PWD

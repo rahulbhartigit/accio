@@ -13,6 +13,7 @@ class TrackingHub {
   private subscriber: Redis | null = null;
   private subscriberReady: Promise<void> | null = null;
   private readonly channels = new Map<string, Set<ClientEntry>>();
+  private readonly subscribing = new Map<string, Promise<unknown>>();
   private readonly userCounts = new Map<string, number>();
   private totalClients = 0;
 
@@ -80,10 +81,10 @@ class TrackingHub {
   async subscribe(orderId: string, userId: string, listener: TrackingListener): Promise<() => Promise<void>> {
     const sub = await this.ensureSubscriber();
     let set = this.channels.get(orderId);
-    const needSubscribe = !set || set.size === 0;
     if (!set) {
       set = new Set<ClientEntry>();
       this.channels.set(orderId, set);
+      this.subscribing.set(orderId,sub.subscribe(channelKey(orderId)));
     }
 
     const entry: ClientEntry = { userId, listener };
@@ -91,12 +92,8 @@ class TrackingHub {
     this.totalClients += 1;
     this.userCounts.set(userId, (this.userCounts.get(userId) ?? 0) + 1);
 
-    if (needSubscribe) {
-      await sub.subscribe(channelKey(orderId));
-    }
-
     let unsubscribed = false;
-    return async () => {
+    const unsubscribe = async () => {
       if (unsubscribed) return;
       unsubscribed = true;
 
@@ -109,15 +106,25 @@ class TrackingHub {
 
         if (currentSet.size === 0) {
           this.channels.delete(orderId);
+          this.subscribing.delete(orderId);
           if (this.subscriber && this.subscriber.status !== 'end') {
             await this.subscriber.unsubscribe(channelKey(orderId)).catch(() => undefined);
           }
         }
       }
     };
+    try {
+      // A second connection must not read its snapshot before Redis acknowledges the first.
+      await this.subscribing.get(orderId);
+      return unsubscribe;
+    } catch (error) {
+      await unsubscribe();
+      throw error;
+    }
   }
 
   async close(): Promise<void> {
+    this.subscribing.clear();
     this.channels.clear();
     this.userCounts.clear();
     this.totalClients = 0;

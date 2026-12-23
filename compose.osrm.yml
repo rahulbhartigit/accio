@@ -1,0 +1,8 @@
+services:
+  osrm:
+    image: osrm/osrm-backend:v5.25.0
+    command: ["osrm-routed", "--algorithm", "mld", "--threads", "2", "/data/map.osrm"]
+    volumes:
+      - ${OSRM_DATA_DIR:-./.osrm}:/data:ro
+    ports:
+      - "127.0.0.1:5001:5000"

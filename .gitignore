@@ -11,3 +11,6 @@ coverage/
 *.key
 *.log
 .DS_Store
+
+.osrm/
+*.osm.pbf
