@@ -8,8 +8,8 @@ Short, committed decisions. Every ADR states options, choice, rationale, and mai
 
 - **Options:** Fastify + TypeScript · NestJS + TypeScript · Express + TypeScript · Python FastAPI
 - **Choice:** **Node.js 22 LTS + TypeScript (strict) + Fastify 5 + Zod (`fastify-type-provider-zod`) + `@fastify/swagger` / `@fastify/swagger-ui`**
-- **Why:** Matches Rahul's stated language preference (Node/TS). Fastify auto-generates OpenAPI 3.1 directly from Zod schemas and serves Swagger UI at `/docs`. It supports clean plugin encapsulation, fast JSON serialization, native `rawBody` capture for webhook HMAC verification (via `addContentTypeParser` override on the payments scope), and straightforward SSE response hijacking (`reply.hijack()`). Much leaner and faster to ship solo than NestJS.
-- **Risk:** Small Zod v3 vs v4 compatibility nuance with `fastify-type-provider-zod`. *Mitigation:* pin exact compatible major versions (`zod@^3.23`, `fastify-type-provider-zod@^4`) during Stage 2 setup.
+- **Why:** Matches Rahul's stated language preference (Node/TS). Fastify auto-generates OpenAPI 3.0.3 directly from Zod schemas and serves Swagger UI at `/docs`. It supports clean plugin encapsulation, fast JSON serialization, native `rawBody` capture for webhook HMAC verification (via `addContentTypeParser` override on the payments scope), and straightforward SSE response hijacking (`reply.hijack()`). Much leaner and faster to ship solo than NestJS.
+- **Compatibility.** Use Zod 4 with fastify-type-provider-zod 7 and Swagger UI 6. Verify response dictionaries, static assets and the generated spec in integration tests.
 
 ## ADR-02: Primary Data Store
 

@@ -2,7 +2,21 @@
 
 Backend for restaurant order dispatch and live rider tracking. Built with Node 22, TypeScript (strict), Fastify 5, Zod, PostgreSQL, Redis 7, and BullMQ.
 
+See the [project review](docs/PROJECT_REVIEW.md) for dependency verification and release priorities.
+
 ## Architecture
+
+```mermaid
+flowchart LR
+    Clients --> API
+    API --> PostgreSQL
+    API --> Redis
+    Worker --> PostgreSQL
+    Worker --> Redis
+    Redis -->|Tracking events| API
+    API -->|SSE| Clients
+    Worker -->|Optional road estimates| OSRM
+```
 
 - **API process (`src/server.ts`)**: auth, orders & strict state machine, raw-body HMAC payment webhooks, Redis GEO location ingestion, SSE tracking hub (multiplexed Redis subscriber with `Last-Event-ID` resume), grounded AI support, admin metrics/delays, flag-gated eval actor hook, and Redis-backed rate limiting (bonus B1).
 - **Worker process (`src/worker.ts`)**: BullMQ `dispatch-order` and `offer-timeout` processors plus a 5s Postgres safety sweeper (overdue offers, orphaned `READY` orders, offline rider cleanup, sampled location history flushing).
@@ -10,7 +24,7 @@ Backend for restaurant order dispatch and live rider tracking. Built with Node 2
 
 ## Local development
 
-Use Node 22 and Docker Compose. For a new checkout, copy `.env.example` to `.env` and set a private `JWT_SECRET` of at least 32 characters. Leave `NEON_DATABASE_URL` blank for local work.
+Use Node 22.12 or later in the 22 series and Docker Compose. For a new checkout, copy `.env.example` to `.env` and set a private `JWT_SECRET` of at least 32 characters. Leave `NEON_DATABASE_URL` blank for local work.
 
 ```sh
 docker compose up -d --build --wait
@@ -44,10 +58,18 @@ Use the [deployment instructions](docs/DEPLOYMENT_PLAN.md#4-migrations--startup-
 - `GET /api/admin/orders/:id/delays`, `GET /api/admin/metrics/dispatch`
 - `POST /api/eval/actors` (enabled only when `ENABLE_EVAL_ENDPOINTS=true`, else `404`)
 
+### Evaluation and tracking
+
+On an isolated evaluation stack, send `{"riders":2,"restaurants":1,"customers":1,"near":{"lat":28.61,"lng":77.21},"rider_capacity":2}` to `POST /api/eval/actors`. Use the issued bearer tokens for the matching roles. The [smoke script](scripts/smoke.sh) shows signing the exact webhook body and sending `X-Signature: t=<unix_seconds>,v1=<hex_hmac_sha256>`.
+
+The customer owner or admin can open the [SSE stream](docs/API_CONTRACT.md#44-live-tracking-sse). A new session receives a snapshot, followed by status, payment, offer and location updates and a heartbeat every 15 seconds by default. Send the previous Redis stream ID as `Last-Event-ID` to resume. When no replay is sent, the server sends a fresh snapshot.
+
 ## Verification & Simulator
 
 ```sh
 npm ci
+npm audit --omit=dev
+npm audit
 npm run lint
 npm run typecheck
 npm run build

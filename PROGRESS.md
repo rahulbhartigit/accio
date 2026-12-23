@@ -1,5 +1,7 @@
 # Stage 2 Progress
 
+Phase 10 committed as `4c57ffd`. The [post-phase review](docs/PROJECT_REVIEW.md) records zero npm audit findings after dependency upgrades, 145 passing tests and remaining deployment work.
+
 Phase 6 adds [weighted allocation](docs/DISPATCH_ROADMAP.md), migration 004, scoring and dispatch race tests, and a [paired benchmark](docs/DISPATCH_BENCHMARK.md). Phase 7 adds atomic GPS validation, H3 search, OSRM estimates, combined-trip limits and a [paired benchmark](docs/PHASE7_BENCHMARK.md). Phase 8 adds migration 005, durable dispatch events, dropout handling and GPS recovery. See [recovery results](docs/PHASE8_BENCHMARK.md). Phase 9 adds migration 006, min-cost matching, preparation previews, shortage estimates and simulated points. See [Phase 9 results](docs/PHASE9_BENCHMARK.md). Phase 10 is planned.
 
 Phase 10 adds the admin dashboard, H3 supply and demand, decision inspection, invariant alerts and optional city and zone queues. See the [load and recovery comparison](docs/PHASE10_BENCHMARK.md) and the Phase 10 operations cases in `tests/integration/dispatch-race.test.ts`.

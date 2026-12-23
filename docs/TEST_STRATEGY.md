@@ -1,6 +1,8 @@
 # Test Strategy — Tomato Live
 
-Runner: **Vitest** (fast TypeScript native execution, parallel control, clean assertions).  
+See the [verified dependency baseline](PROJECT_REVIEW.md#verified-locally). Run `npm ci`, `npm audit --omit=dev` and `npm audit` before the suite. Use the locked Vitest 5 and Vite 8 pair on Node 22.12+ in the 22 series.
+
+Runner: **Vitest 5** (fast TypeScript native execution, parallel control, clean assertions).
 Use `npm run test:services` to start dedicated PostgreSQL 16 and Redis 7 containers and apply migrations. Run `npm test`, then `npm run test:stop` to discard the fixtures. Vitest uses isolated URLs and disables live Gemini requests. The persistent Neon database is reserved for application data.
 
 ## 1. Test Pyramid Mapped to Rubric

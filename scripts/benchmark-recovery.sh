@@ -26,8 +26,7 @@ if [ "${1:-}" = zones ]; then
   fixture=zones
   export DISPATCH_ZONES=2 H3_ENABLED=true DISPATCH_BATCH_ENABLED=true DISPATCH_STRATEGY=weighted_greedy OSRM_URL=''
 fi
-git archive "$ref" | tar -x -C "$baseline"
-ln -s "$PWD/node_modules" "$baseline/node_modules"
+sh scripts/prepare-baseline.sh "$ref" "$baseline"
 for phase in "$prior" "$current"; do
   root=$PWD
   if [ "$phase" = "$prior" ]; then root=$baseline; fi

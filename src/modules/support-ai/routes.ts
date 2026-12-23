@@ -52,7 +52,7 @@ export function registerSupportRoutes(app: FastifyInstance): void {
         order_id: z.string().uuid(),
         classifications: z.array(z.object({
           reason: z.enum(DELAY_REASONS), confidence: z.number().min(0).max(1),
-          evidence: z.record(z.unknown()), source: z.string(), created_at: z.string().datetime(),
+          evidence: z.record(z.string(), z.unknown()), source: z.string(), created_at: z.string().datetime(),
         })),
       }) },
     },
@@ -66,7 +66,7 @@ export function registerSupportRoutes(app: FastifyInstance): void {
       tags: ['admin'],
       summary: 'Retrieve dispatch health and invariant metrics',
       response: { 200: z.object({
-        orders_by_status: z.record(z.number().int().nonnegative()),
+        orders_by_status: z.record(z.string(), z.number().int().nonnegative()),
         active_offers: z.number().int().nonnegative(), online_riders: z.number().int().nonnegative(),
         escalated_orders: z.number().int().nonnegative(), over_capacity_riders: z.number().int().nonnegative(),
       }) },

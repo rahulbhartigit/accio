@@ -41,8 +41,7 @@ if [ "${1:-}" = phase7 ] || [ "${1:-}" = phase8 ] || [ "${1:-}" = phase9 ] || [ 
   fi
   baseline=$(mktemp -d)
   trap 'rm -rf "$baseline"' EXIT
-  git archive "$ref" | tar -x -C "$baseline"
-  ln -s "$PWD/node_modules" "$baseline/node_modules"
+  sh scripts/prepare-baseline.sh "$ref" "$baseline"
   (cd "$baseline" && npm run build)
 fi
 for strategy in $runs; do

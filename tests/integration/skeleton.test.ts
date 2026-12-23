@@ -36,6 +36,15 @@ describe('M0 walking skeleton (real Postgres and Redis)', () => {
     expect(specification.json().paths['/health']).toBeDefined();
   });
 
+  it('serves the Swagger stylesheet and JavaScript bundle with the correct content types', async () => {
+    for (const [asset, type] of [['swagger-ui.css', 'text/css'], ['swagger-ui-bundle.js', 'javascript']] as const) {
+      const response = await app.inject('/docs/static/' + asset);
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['content-type']).toContain(type);
+      expect(response.body.length).toBeGreaterThan(1000);
+    }
+  });
+
   it('documents security, required headers, raw webhook JSON, SSE, admin responses and errors', async () => {
     const { paths, components } = (await app.inject({ method: 'GET', url: '/docs/json' })).json();
     expect(components.securitySchemes.BearerAuth.scheme).toBe('bearer');

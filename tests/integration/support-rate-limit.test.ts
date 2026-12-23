@@ -202,12 +202,21 @@ describe('M7 AI support, admin ops & B1 rate limiting bonus', () => {
     expect(delays.statusCode).toBe(200);
     expect(delays.json().classifications.length).toBeGreaterThanOrEqual(2);
 
+    expect(delays.json().classifications).toContainEqual(expect.objectContaining({
+      reason: 'NO_RIDER_AVAILABLE',
+      evidence: expect.objectContaining({
+        expired_offers_count: expect.any(Number),
+        elapsed_seconds_by_stage: expect.any(Object),
+      }),
+    }));
+
     const metrics = await app.inject({
       method: 'GET',
       url: '/api/admin/metrics/dispatch',
       headers: { authorization: `Bearer ${adminToken}` },
     });
     expect(metrics.statusCode).toBe(200);
+    expect(metrics.json().orders_by_status.READY).toBeGreaterThan(0);
     expect(metrics.json().over_capacity_riders).toBe(0);
 
     // Non-admin rejected
