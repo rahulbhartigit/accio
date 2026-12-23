@@ -21,7 +21,8 @@
     "test:watch": "vitest",
     "smoke": "sh scripts/smoke.sh",
     "test:services": "docker compose -f compose.test.yml up -d --wait && DATABASE_URL=postgresql://tomato:tomato@127.0.0.1:55432/tomato_test DOTENV_CONFIG_PATH=/dev/null npm run migrate",
-    "test:stop": "docker compose -f compose.test.yml down"
+    "test:stop": "docker compose -f compose.test.yml down",
+    "benchmark:dispatch": "sh scripts/benchmark-dispatch.sh"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.2",

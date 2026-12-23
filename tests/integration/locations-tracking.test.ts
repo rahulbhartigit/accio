@@ -6,7 +6,7 @@ import { issueToken } from '../../src/common/auth.js';
 import { config } from '../../src/common/config.js';
 import { db } from '../../src/common/db.js';
 import { redis } from '../../src/common/redis.js';
-import { findNearestOnlineRiders, REDIS_KEYS, seedRiderLocation, setRiderActiveOrder } from '../../src/modules/locations/service.js';
+import { findNearestOnlineRiders, flushLocationHistory, REDIS_KEYS, seedRiderLocation, setRiderActiveOrder } from '../../src/modules/locations/service.js';
 import { computeWebhookSignature } from '../../src/modules/payments/signature.js';
 import { toolGetRiderLocationAndEta } from '../../src/modules/support-ai/tools.js';
 import { replayTrackingEvents } from '../../src/modules/tracking/publisher.js';
@@ -96,6 +96,8 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
   });
 
   afterAll(async () => {
+    // Persist queued samples before deleting their referenced riders and orders.
+    await flushLocationHistory();
     if (orderIds.length > 0) {
       await db.query('DELETE FROM orders WHERE id = ANY($1::uuid[])', [orderIds]);
       for (const oid of orderIds) {
@@ -103,7 +105,7 @@ describe('M4 Locations & M6 Realtime SSE Tracking', () => {
       }
     }
     if (userIds.length > 0) {
-      await redis.del(...[rider1Id, rider2Id].flatMap((id) => [REDIS_KEYS.riderActiveOrders(id), REDIS_KEYS.riderPos(id)]));
+      await redis.del(...[rider1Id, rider2Id].flatMap((id) => [REDIS_KEYS.riderActiveOrders(id), REDIS_KEYS.riderPos(id), REDIS_KEYS.onlineSince(id)]));
       await redis.zrem(REDIS_KEYS.ridersGeo, ...userIds);
       await redis.zrem(REDIS_KEYS.ridersLastSeen, ...userIds);
       await db.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [userIds]);

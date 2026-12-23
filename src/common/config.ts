@@ -32,6 +32,15 @@ const envSchema = z.object({
   ENABLE_EVAL_ENDPOINTS: boolFromEnv(false),
   RUN_WORKER_IN_PROCESS: boolFromEnv(false),
   OFFER_TTL_SECONDS: z.coerce.number().positive().default(30),
+  DISPATCH_STRATEGY: z.enum(['nearest_available', 'weighted_greedy']).default('weighted_greedy'),
+  DISPATCH_PREFER_IDLE: boolFromEnv(true),
+  DISPATCH_IDLE_ETA_TOLERANCE_MIN: z.coerce.number().finite().nonnegative().default(3),
+  DISPATCH_WEIGHT_ETA: z.coerce.number().min(0).max(1).default(0.35),
+  DISPATCH_WEIGHT_LOAD: z.coerce.number().min(0).max(1).default(0.25),
+  DISPATCH_WEIGHT_DETOUR: z.coerce.number().min(0).max(1).default(0.15),
+  DISPATCH_WEIGHT_IDLE: z.coerce.number().min(0).max(1).default(0.1),
+  DISPATCH_WEIGHT_ACCEPTANCE: z.coerce.number().min(0).max(1).default(0.1),
+  DISPATCH_WEIGHT_FRESHNESS: z.coerce.number().min(0).max(1).default(0.05),
   DISPATCH_INITIAL_RADIUS_KM: z.coerce.number().positive().default(3),
   DISPATCH_RADIUS_STEPS_KM: radiusStepsFromEnv,
   DISPATCH_MAX_ATTEMPTS: z.coerce.number().int().positive().default(8),
@@ -62,6 +71,11 @@ const envSchema = z.object({
 const result = envSchema.safeParse(process.env);
 if (!result.success) {
   throw new Error(`Invalid environment configuration: ${result.error.message}`);
+}
+
+if (result.data.DISPATCH_STRATEGY === 'weighted_greedy' &&
+    !Object.entries(result.data).some(([key, value]) => key.startsWith('DISPATCH_WEIGHT_') && Number(value) > 0)) {
+  throw new Error('At least one dispatch weight must be positive');
 }
 
 if (result.data.NODE_ENV === 'production' && result.data.JWT_SECRET === 'dev-only-change-this-secret-before-deploy-please') {

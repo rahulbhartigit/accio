@@ -62,6 +62,7 @@ Unified auth/actor table. For `restaurant` and `rider` roles, `restaurants.id` a
 |---|---|---|---|
 | `id` | `UUID` | `PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE` | Same ID as rider user |
 | `capacity` | `INTEGER` | `NOT NULL DEFAULT 2 CHECK (capacity >= 1 AND capacity <= 10)` | Max concurrent reserved + assigned orders |
+| `idle_since` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()` | Reset on transition from positive load to zero |
 | `active_load` | `INTEGER` | `NOT NULL DEFAULT 0` | **Pending `CREATED` offers + active assigned orders** |
 | `last_lat` | `DOUBLE PRECISION` | nullable | Last flushed snapshot |
 | `last_lng` | `DOUBLE PRECISION` | nullable | Last flushed snapshot |
@@ -142,6 +143,8 @@ Immutable audit trail feeding AI support timelines (`get_order_timeline`) and de
 Index: `idx_order_history_order ON order_status_history (order_id, created_at ASC)`
 
 ### `offers`
+
+Migration 004 adds nullable `allocation_decision JSONB` for the [dispatch strategy and ranking details](DISPATCH_ROADMAP.md). Historical offers can have no decision.
 
 | Column | Type | Constraints | Notes |
 |---|---|---|---|
@@ -251,6 +254,7 @@ Index: `idx_delay_class_order ON delay_classifications (order_id, created_at DES
 
 | Key Pattern | Redis Type | Contents | TTL | Expected Cardinality |
 |---|---|---|---|---|
+| `rider:online_since:{riderId}` | String | Continuous session start in Unix ms | Offline threshold, renewed on ping | Online riders |
 | `riders:geo` | `GEO` (Sorted Set) | Member: `rider_id`, score: geohash of `(lng, lat)` | None (filtered by `riders:last_seen`) | 100 (eval) – 50k (city) |
 | `riders:last_seen` | `ZSET` | Member: `rider_id`, score: Unix ms of last ping | None (pruned when > 1h stale) | 100 – 50k |
 | `rider:pos:{riderId}` | `HASH` | `lat`, `lng`, `speed_kmh`, `heading`, `ts_ms`, `flushed_at_ms` | `300s` | 100 – 50k |

@@ -1,8 +1,11 @@
+import { redis } from '../../common/redis.js';
+import { dispatchWeights, rankRiders, type RiderStats } from './scoring.js';
 import { config } from '../../common/config.js';
 import { db, withTransaction } from '../../common/db.js';
 import { AppError } from '../../common/errors.js';
 import type { DispatchState, OrderStatus } from '../../common/types.js';
 import {
+  REDIS_KEYS,
   cleanupOfflineRiders,
   findNearestOnlineRiders,
   flushLocationHistory,
@@ -61,14 +64,21 @@ export async function processDispatchJob(orderId: string): Promise<{
     return { kind: 'DONE' };
   }
 
+  const weighted = config.DISPATCH_STRATEGY === 'weighted_greedy';
   const radiusKm = pickRadiusKm(pre.dispatch_attempts);
+  const searchKm = weighted ? Math.max(radiusKm, pickRadiusKm(pre.dispatch_attempts + 2)) : radiusKm;
   // Capacity and round exclusions live in PostgreSQL, so a fixed GEO count
   // can hide the first eligible rider behind stale or full riders.
-  const candidates = await findNearestOnlineRiders(pre.pickup_lat, pre.pickup_lng, radiusKm, null);
+  const candidates = await findNearestOnlineRiders(pre.pickup_lat, pre.pickup_lng, searchKm, null);
 
-  const candidateIds = candidates.map((candidate) => candidate.riderId);
+  const ids = candidates.map(c => c.riderId);
+  const sessions = new Map<string, number>();
+  if (weighted && ids.length) {
+    const starts = await redis.mget(ids.map(REDIS_KEYS.onlineSince));
+    starts.forEach((start, i) => { if (start) sessions.set(ids[i]!, Number(start)); });
+  }
 
-  // Lock the order first, then claim at most one rider in GEO distance order.
+  // Lock the order first, then claim at most one rider in strategy order.
   const outcome = await withTransaction(async (tx) => {
     const orderRes = await tx.query<OrderDispatchRow>(
       `SELECT id, status, assigned_rider_id, dispatch_state, pickup_lat, pickup_lng, dispatch_attempts, dispatch_round
@@ -101,9 +111,34 @@ export async function processDispatchJob(orderId: string): Promise<{
           SELECT 1 FROM offers f
           WHERE f.order_id = $2 AND f.rider_id = r.id AND f.attempt_round = $3
         )`;
+    let ranked: ReturnType<typeof rankRiders> = [];
+    if (weighted && ids.length) {
+      // One snapshot for all candidates. Score before locking any rider.
+      const stats = await tx.query<RiderStats>(
+        `SELECT r.id, r.active_load, r.capacity, r.idle_since,
+           history.accepted, history.outcomes,
+           CASE WHEN r.active_load > 0 THEN (
+             SELECT json_agg(json_build_object(
+               'lat', CASE WHEN o.status = 'PICKED_UP' THEN o.dropoff_lat ELSE o.pickup_lat END,
+               'lng', CASE WHEN o.status = 'PICKED_UP' THEN o.dropoff_lng ELSE o.pickup_lng END))
+             FROM orders o WHERE o.assigned_rider_id = r.id AND o.status IN ('READY','PICKED_UP')
+           ) END AS stops
+         FROM riders r
+         CROSS JOIN LATERAL (
+           SELECT count(*)::int AS outcomes, (count(*) FILTER (WHERE status = 'ACCEPTED'))::int AS accepted
+           FROM (SELECT status FROM offers WHERE rider_id = r.id
+                 AND status IN ('ACCEPTED','DECLINED','EXPIRED') ORDER BY created_at DESC LIMIT 50) recent
+         ) history
+         WHERE r.id = ANY($1::uuid[]) AND r.active_load < r.capacity
+           AND NOT EXISTS (SELECT 1 FROM offers WHERE order_id = $2 AND rider_id = r.id AND attempt_round = $3)`,
+        [ids, orderId, round],
+      );
+      ranked = rankRiders({ lat: order.pickup_lat, lng: order.pickup_lng }, candidates, stats.rows, sessions, radiusKm);
+    }
+    const candidateIds = weighted ? ranked.map(r => r.id) : ids;
     const params = [candidateIds, orderId, round];
-    const claimed = await tx.query<{ id: string }>(
-      `SELECT r.id ${eligibility}
+    const claimed = await tx.query<{ id: string; active_load: number; capacity: number }>(
+      `SELECT r.id, r.active_load, r.capacity ${eligibility}
        ORDER BY c.position
        LIMIT 1 FOR UPDATE OF r SKIP LOCKED`,
       params,
@@ -136,6 +171,13 @@ export async function processDispatchJob(orderId: string): Promise<{
       };
     }
 
+    const selected = ranked.find(r => r.id === chosen.riderId);
+    const decision = {
+      strategy: config.DISPATCH_STRATEGY, version: 1, radiusKm, searchKm,
+      candidateCount: candidateIds.length, distanceKm: chosen.distanceKm,
+      reservedLoadBefore: claimed.rows[0]!.active_load, capacity: claimed.rows[0]!.capacity,
+      ...(selected && { selected, weights: dispatchWeights() }),
+    };
     // Reserve capacity slot atomically at offer creation
     await tx.query(
       `UPDATE riders SET active_load = active_load + 1 WHERE id = $1`,
@@ -143,10 +185,10 @@ export async function processDispatchJob(orderId: string): Promise<{
     );
 
     const offerRes = await tx.query<OfferRow>(
-      `INSERT INTO offers (order_id, rider_id, status, attempt_round, distance_km, expires_at)
-       VALUES ($1, $2, 'CREATED', $3, $4, clock_timestamp() + make_interval(secs => $5::double precision))
+      `INSERT INTO offers (order_id, rider_id, status, attempt_round, distance_km, expires_at, allocation_decision)
+       VALUES ($1, $2, 'CREATED', $3, $4, clock_timestamp() + make_interval(secs => $5::double precision), $6::jsonb)
        RETURNING id, order_id, rider_id, status, attempt_round, distance_km, expires_at`,
-      [orderId, chosen.riderId, round, chosen.distanceKm, config.OFFER_TTL_SECONDS],
+      [orderId, chosen.riderId, round, chosen.distanceKm, config.OFFER_TTL_SECONDS, decision],
     );
     const offer = offerRes.rows[0]!;
 

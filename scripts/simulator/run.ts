@@ -15,6 +15,7 @@ export interface Options {
   drainSec: number;
   webhookSecret: string;
   databaseUrl?: string;
+  seed?: number;
 }
 
 const point = z.object({ lat: z.number(), lng: z.number() });
@@ -166,6 +167,13 @@ export async function runSimulation(args: Options) {
   function startRider(r: Rider, index: number) {
     const path = `/api/riders/${r.id}`;
     const trips: Trip[] = [];
+    // Independent streams keep each rider's idle movement repeatable even
+    // when poll responses arrive in a different order.
+    let state = ((args.seed ?? 0) + index) >>> 0;
+    const random = args.seed === undefined ? Math.random : () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state / 4294967296;
+    };
     let position = { lat: center.lat + ((index % 10) - 5) * 0.001, lng: center.lng + (Math.floor(index / 10) - 5) * 0.001 };
 
     async function poll() {
@@ -196,7 +204,7 @@ export async function runSimulation(args: Options) {
     async function move() {
       const trip = trips[0];
       if (!trip) {
-        position = { lat: position.lat + (Math.random() - 0.5) * 0.0008, lng: position.lng + (Math.random() - 0.5) * 0.0008 };
+        position = { lat: position.lat + (random() - 0.5) * 0.0008, lng: position.lng + (random() - 0.5) * 0.0008 };
       } else if (trip.stage === 'pickup') {
         position = trip.pickup;
       } else if (trip.stage === 'halfway') {

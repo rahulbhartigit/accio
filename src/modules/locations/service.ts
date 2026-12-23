@@ -6,6 +6,7 @@ import { publishTrackingEvent } from '../tracking/publisher.js';
 import { computeEta, type EtaPhase } from './eta.js';
 
 export const REDIS_KEYS = {
+  onlineSince: (id: string) => `rider:online_since:${id}`,
   ridersGeo: 'riders:geo',
   ridersLastSeen: 'riders:last_seen',
   historyQueue: 'loc:history:queue',
@@ -45,6 +46,8 @@ export interface CandidateRider {
   riderId: string;
   distanceKm: number;
   lastSeenMs: number;
+  lat: number;
+  lng: number;
 }
 
 interface HistorySample {
@@ -74,6 +77,8 @@ export async function seedRiderLocation(
 ): Promise<void> {
   await redis
     .pipeline()
+    .set(REDIS_KEYS.onlineSince(riderId), String(nowMs), 'EX', config.RIDER_OFFLINE_THRESHOLD_SECONDS, 'NX')
+    .expire(REDIS_KEYS.onlineSince(riderId), config.RIDER_OFFLINE_THRESHOLD_SECONDS)
     .geoadd(REDIS_KEYS.ridersGeo, lng, lat, riderId)
     .zadd(REDIS_KEYS.ridersLastSeen, String(nowMs), riderId)
     .hset(REDIS_KEYS.riderPos(riderId), {
@@ -196,7 +201,8 @@ export async function findNearestOnlineRiders(
     'km',
     'ASC',
     'WITHDIST',
-  )) as Array<[string, string]>;
+    'WITHCOORD',
+  )) as Array<[string, string, [string, string]]>;
 
   if (!raw || raw.length === 0) return [];
 
@@ -214,6 +220,7 @@ export async function findNearestOnlineRiders(
     candidates.push({
       riderId: entry[0],
       distanceKm: Number(entry[1]),
+      lng: Number(entry[2][0]), lat: Number(entry[2][1]),
       lastSeenMs,
     });
     if (limit !== null && candidates.length >= limit) break;
@@ -245,6 +252,8 @@ export async function recordRiderLocation(
   // Hot path: single Redis pipeline, zero synchronous Postgres writes for idle riders
   await redis
     .pipeline()
+    .set(REDIS_KEYS.onlineSince(riderId), String(nowMs), 'EX', config.RIDER_OFFLINE_THRESHOLD_SECONDS, 'NX')
+    .expire(REDIS_KEYS.onlineSince(riderId), config.RIDER_OFFLINE_THRESHOLD_SECONDS)
     .geoadd(REDIS_KEYS.ridersGeo, input.lng, input.lat, riderId)
     .zadd(REDIS_KEYS.ridersLastSeen, String(nowMs), riderId)
     .hset(posKey, hashFields)

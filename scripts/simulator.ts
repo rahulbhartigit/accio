@@ -13,6 +13,7 @@ const { values } = parseArgs({
     'duration-sec': { type: 'string', default: '120' },
     'drain-sec': { type: 'string', default: '75' },
     'webhook-secret': { type: 'string' },
+    seed: { type: 'string' },
     'verify-db': { type: 'boolean' },
   },
 });
@@ -21,6 +22,7 @@ try {
   const count = z.coerce.number().int().positive();
   const options = {
     baseUrl: z.string().url().parse(values['base-url']).replace(/\/$/, ''),
+    ...(values.seed !== undefined && { seed: z.coerce.number().int().parse(values.seed) }),
     orders: count.parse(values.orders),
     riders: count.max(500).parse(values.riders),
     restaurants: count.max(100).parse(values.restaurants),

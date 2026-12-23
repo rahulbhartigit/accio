@@ -1,5 +1,7 @@
 # Stage 2 Progress
 
+Phase 6 adds [weighted allocation](docs/DISPATCH_ROADMAP.md), migration 004, scoring and dispatch race tests, and a [paired benchmark](docs/DISPATCH_BENCHMARK.md). Phases 7–10 are planned.
+
 Status values: `not started` · `in progress` · `done` · `blocked`. Evidence is a commit hash or named test/command.
 
 | ID | Status | Evidence / Notes |

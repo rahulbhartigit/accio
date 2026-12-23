@@ -1,6 +1,6 @@
 # Dispatch Design — Tomato Live (20 pts + Walkthrough Critical)
 
-Target workload: **300 concurrent `READY` orders / 100 riders in 2 minutes**, **zero double assignment**, **zero capacity violations**, fast nearest-rider assignment, clean 30-second offer timeout cascade.
+Target workload: **300 concurrent `READY` orders / 100 riders in 2 minutes**, **zero double assignment**, **zero capacity violations**, fast capacity-aware assignment, clean 30-second offer timeout cascade.
 
 ## 1. Trigger & Queue Contract
 
@@ -11,8 +11,8 @@ Every five seconds by default the worker expires up to 200 overdue offers and ch
 ## 2. Candidate Selection & Radius Expansion
 
 1. Search within 3, 6, 10 and 15 km by default. Each pair of attempts advances one step, up to the last configured radius.
-2. Redis `GEOSEARCH ... ASC WITHDIST` returns riders throughout that radius. `ZMSCORE` excludes riders with missing or stale heartbeats. A fixed count before these checks could hide an available rider behind stale or full riders.
-3. PostgreSQL uses `WITH ORDINALITY` to preserve distance order. Skip riders at capacity, riders already offered the order this round and rows locked by another transaction.
+2. Redis `GEOSEARCH ... ASC WITHDIST WITHCOORD` returns riders throughout that radius. `ZMSCORE` excludes riders with missing or stale heartbeats. A fixed count before these checks could hide an available rider behind stale or full riders.
+3. The default [weighted strategy](DISPATCH_ROADMAP.md) checks one additional radius for idle alternatives and ranks by idle preference and cost. The `nearest_available` baseline uses distance order within the current radius. PostgreSQL uses `WITH ORDINALITY` to preserve the chosen ranking. Skip riders at capacity, riders already offered the order this round and rows locked by another transaction.
 4. On a miss, save the deadline and increment the attempt counter in the same transaction. If eligible riders appear locked, retry in 300 ms. Otherwise back off for 2, 4, 8 and then 15 seconds by default.
 5. At the configured miss threshold (eight attempts by default), mark the order `ESCALATED` and retry every 30 seconds. After the cooldown a previously offered rider is eligible again. The first successful offer starts the next round with one attempt. Empty searches leave the round unchanged.
 

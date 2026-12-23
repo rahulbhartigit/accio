@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { onTestFinished, afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../src/app.js';
 import { issueToken } from '../../src/common/auth.js';
 import { config } from '../../src/common/config.js';
@@ -29,6 +29,7 @@ describe('G1 Dispatch correctness & race tests', () => {
     }
     if (userIds.length > 0) {
       await redis.zrem(REDIS_KEYS.ridersGeo, ...userIds);
+      await redis.del(...userIds.map(REDIS_KEYS.onlineSince));
       await redis.zrem(REDIS_KEYS.ridersLastSeen, ...userIds);
       await db.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [userIds]);
     }
@@ -245,7 +246,10 @@ describe('G1 Dispatch correctness & race tests', () => {
     expect(createdOffers.rowCount).toBe(1);
   });
 
-  it('expands the radius when nearby capacity is reserved', async () => {
+  it('preserves gradual radius expansion and retry deadlines in nearest mode', async ({ onTestFinished }) => {
+    const strategy = config.DISPATCH_STRATEGY;
+    onTestFinished(() => { config.DISPATCH_STRATEGY = strategy; });
+    config.DISPATCH_STRATEGY = 'nearest_available';
     const cust = await seedActor('customer', 22, 77);
     const rest = await seedActor('restaurant', 22, 77);
     const near = await seedActor('rider', 22.001, 77, 1);
@@ -261,6 +265,98 @@ describe('G1 Dispatch correctness & race tests', () => {
     expect((await processDispatchJob(next)).kind).toBe('RETRY');
     await makeRetryDue(next);
     expect(await processDispatchJob(next)).toMatchObject({ kind: 'OFFERED', riderId: far.id });
+  });
+
+  it.each(['nearest_available', 'weighted_greedy'] as const)(
+    '%s handles a busy rider at 2.9 km and an idle alternative at 3.1 km', async (strategy) => {
+      const original = config.DISPATCH_STRATEGY;
+      onTestFinished(() => { config.DISPATCH_STRATEGY = original; });
+      config.DISPATCH_STRATEGY = strategy;
+      const lat = strategy === 'weighted_greedy' ? 18 : 19;
+      const cust = await seedActor('customer', lat, 77);
+      const rest = await seedActor('restaurant', lat, 77);
+      const busy = await seedActor('rider', lat + 0.026, 77);
+      const idle = await seedActor('rider', lat + 0.028, 77);
+      const first = await seedReadyOrder(cust.id, rest.id, lat, 77);
+      const initial = await processDispatchJob(first);
+      expect(initial.riderId).toBe(busy.id);
+      await acceptOffer(busy.id, initial.offerId!);
+      const order = await seedReadyOrder(cust.id, rest.id, lat, 77);
+      const outcomes = await Promise.all(Array.from({ length: 5 }, () => processDispatchJob(order)));
+      const expected = strategy === 'weighted_greedy' ? idle.id : busy.id;
+      expect(outcomes.filter(r => r.kind === 'OFFERED').map(r => r.riderId)).toEqual([expected]);
+      const offers = await db.query('SELECT allocation_decision FROM offers WHERE order_id = $1', [order]);
+      expect(offers.rowCount).toBe(1);
+      const decision = offers.rows[0].allocation_decision;
+      expect(decision.strategy).toBe(strategy);
+      if (strategy === 'weighted_greedy') {
+        expect(decision.selected).toMatchObject({ preferred: true, id: idle.id, local: false, acceptance: 0.8 });
+        expect(decision.selected.score).toBeGreaterThan(0);
+      } else expect(decision.reservedLoadBefore).toBe(1);
+    },
+  );
+
+  it('immediately expands past a full rider and resets idle credit after a heartbeat gap', async () => {
+    const cust = await seedActor('customer', 37, 77);
+    const rest = await seedActor('restaurant', 37, 77);
+    const near = await seedActor('rider', 37, 77, 1);
+    const far = await seedActor('rider', 37.04, 77);
+    const key = REDIS_KEYS.onlineSince(far.id);
+    const old = Date.now() - 120_000;
+    await redis.set(key, old, 'EX', 10);
+    await seedRiderLocation(far.id, 37.04, 77);
+    expect(await redis.get(key)).toBe(String(old));
+    expect(await redis.ttl(key)).toBeGreaterThan(10);
+    await redis.expire(key, 0);
+    const now = Date.now();
+    await seedRiderLocation(far.id, 37.04, 77, now);
+    expect(await redis.get(key)).toBe(String(now));
+    const dispatch = async () => processDispatchJob(await seedReadyOrder(cust.id, rest.id, 37, 77));
+    expect((await dispatch()).riderId).toBe(near.id);
+    expect((await dispatch()).riderId).toBe(far.id);
+  });
+
+  it('updates idle time on the final release and learns from a declined offer', async () => {
+    const cust = await seedActor('customer', 20, 77);
+    const rest = await seedActor('restaurant', 20, 77);
+    const rider = await seedActor('rider', 20, 77);
+    const seed = () => seedReadyOrder(cust.id, rest.id, 20, 77);
+    const first = await processDispatchJob(await seed());
+    const second = await processDispatchJob(await seed());
+    await db.query("UPDATE riders SET idle_since = NOW() - INTERVAL '1 hour' WHERE id = $1", [rider.id]);
+    const decline = (id: string) => app.inject({
+      method: 'POST', url: `/api/riders/${rider.id}/offers/${id}/decline`,
+      headers: { authorization: `Bearer ${rider.token}` },
+    });
+    const load = async () => (await db.query(
+      "SELECT active_load, idle_since > NOW() - INTERVAL '1 minute' AS reset FROM riders WHERE id = $1", [rider.id],
+    )).rows[0];
+    expect((await decline(first.offerId!)).statusCode).toBe(200);
+    expect(await load()).toEqual({ active_load: 1, reset: false });
+    expect((await decline(second.offerId!)).statusCode).toBe(200);
+    expect(await load()).toEqual({ active_load: 0, reset: true });
+    const third = await processDispatchJob(await seed());
+    const result = await db.query('SELECT allocation_decision FROM offers WHERE id = $1', [third.offerId]);
+    expect(result.rows[0].allocation_decision.selected.acceptance).toBeCloseTo(4 / 7);
+  });
+
+  it('bypasses a locked top candidate without reserving the same slot twice', async () => {
+    const cust = await seedActor('customer', 21, 77);
+    const rest = await seedActor('restaurant', 21, 77);
+    const near = await seedActor('rider', 21, 77, 1);
+    const far = await seedActor('rider', 21.005, 77, 1);
+    const order = await seedReadyOrder(cust.id, rest.id, 21, 77);
+    const blocker = await db.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT id FROM riders WHERE id = $1 FOR UPDATE', [near.id]);
+      expect((await processDispatchJob(order)).riderId).toBe(far.id);
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+    }
+    const loads = await db.query('SELECT active_load FROM riders WHERE id = $1', [near.id]);
+    expect(loads.rows[0].active_load).toBe(0);
   });
 
   it('bounds fast retries when the only available rider stays locked', async () => {
@@ -451,8 +547,11 @@ describe('G1 Dispatch correctness & race tests', () => {
     }
   });
 
-  it('handles 300 concurrent READY orders / 100 riders with 0 double assignments and 0 capacity violations', async () => {
-    const baseLat = 29.50;
+  it.each(['nearest_available', 'weighted_greedy'] as const)('%s handles 300 concurrent READY orders / 100 riders with 0 double assignments and 0 capacity violations', async (strategy) => {
+    const original = config.DISPATCH_STRATEGY;
+    onTestFinished(() => { config.DISPATCH_STRATEGY = original; });
+    config.DISPATCH_STRATEGY = strategy;
+    const baseLat = strategy === 'weighted_greedy' ? 29.50 : 30.50;
     const baseLng = 77.50;
     const cust = await seedActor('customer', baseLat, baseLng);
     const rest = await seedActor('restaurant', baseLat, baseLng);
