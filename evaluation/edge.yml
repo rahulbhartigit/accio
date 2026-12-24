@@ -1,0 +1,10 @@
+# Applied only on a host with the separate evaluation project running.
+services:
+  caddy:
+    networks: [default, judge-edge]
+    volumes:
+      - /opt/tomato-live/evaluation/Caddyfile:/etc/caddy/Caddyfile:ro
+networks:
+  judge-edge:
+    external: true
+    name: tomato-evaluator_judge-edge

@@ -1,0 +1,80 @@
+name: tomato-evaluator
+x-common: &common
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: local
+    options: {max-size: "5m", max-file: "2"}
+services:
+  eval-db:
+    <<: *common
+    image: postgres:16-alpine
+    mem_limit: 224m
+    command: [postgres, -c, shared_buffers=32MB, -c, work_mem=2MB, -c, max_connections=35]
+    environment:
+      POSTGRES_PASSWORD: ${EVAL_DB_KEY:?missing evaluation database credential}
+      POSTGRES_DB: evaluation
+      POSTGRES_USER: evaluator
+    volumes: [judge-db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "evaluator", "-d", "evaluation"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+  eval-redis:
+    <<: *common
+    image: redis:7-alpine
+    mem_limit: 96m
+    command: ["redis-server","--appendonly","yes","--maxmemory","64mb","--maxmemory-policy","noeviction"]
+    volumes: [judge-cache:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+  judge-api:
+    <<: *common
+    image: tomato-live:${EVAL_TAG:?missing evaluation release}
+    pull_policy: never
+    init: true
+    mem_limit: 352m
+    cpus: 0.8
+    networks: [default, judge-edge]
+    depends_on:
+      eval-db: {condition: service_healthy}
+      eval-redis: {condition: service_healthy}
+    environment:
+      NODE_ENV: test
+      NODE_OPTIONS: --max-old-space-size=224
+      LOG_LEVEL: warn
+      HOST: 0.0.0.0
+      PORT: "3000"
+      DATABASE_URL: postgresql://evaluator:${EVAL_DB_KEY}@eval-db:5432/evaluation
+      REDIS_URL: redis://eval-redis:6379/0
+      JWT_SECRET: ${EVAL_JWT:?missing evaluation signing key}
+      PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
+      ENABLE_EVAL_ENDPOINTS: "true"
+      RUN_WORKER_IN_PROCESS: "true"
+      REQUIRE_WORKER_HEARTBEAT: "true"
+      TRUST_PROXY_HOP: "true"
+      RATE_LIMIT_ENABLED: "true"
+      RATE_LIMIT_DEFAULT_PER_MIN: "1200"
+      SSE_MAX_CONNECTIONS_GLOBAL: "300"
+      DISPATCH_STRATEGY: nearest_available
+      DISPATCH_BATCH_ENABLED: "false"
+      OFFER_TTL_SECONDS: "30"
+      RIDER_OFFLINE_THRESHOLD_SECONDS: "60"
+      GPS_MAX_SPEED_KMH: "3000"
+      LLM_PROVIDER: none
+      CORS_ORIGIN: disabled
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/ready').then(r=>process.exit(r.ok?0:1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+networks:
+  default: {internal: true}
+  judge-edge: {internal: true}
+volumes:
+  judge-db:
+  judge-cache:

@@ -2,15 +2,26 @@
 
 Backend for restaurant order dispatch and live rider tracking. Built with Node 22, TypeScript (strict), Fastify 5, Zod, PostgreSQL, Redis 7, and BullMQ.
 
-See the [project review](docs/PROJECT_REVIEW.md) for dependency verification and release priorities.
+## Automated evaluation
 
-## Live deployment
+**Submit this base URL** `https://eval.3-85-197-99.sslip.io` · [Swagger](https://eval.3-85-197-99.sslip.io/docs) · [OpenAPI](https://eval.3-85-197-99.sslip.io/docs/json) · [Readiness](https://eval.3-85-197-99.sslip.io/ready)
+
+Use synthetic data only. This public sandbox has its own PostgreSQL, Redis and JWT key. It enables `POST /api/eval/actors`, uses the prescribed mock payment secret `whsec_aiopen_r2_test` and offers each READY order to the nearest eligible rider. See the [evaluation guide](docs/EVALUATION.md) for the exact contract and walkthrough.
+
+From a clean checkout with Node.js 22.12+, Docker Compose and curl, run the full flow on a fresh local stack.
+
+```sh
+npm ci
+npm run evaluate
+```
+
+## Production demo
 
 API base URL `https://3-85-197-99.sslip.io` · [Swagger UI](https://3-85-197-99.sslip.io/docs) · [OpenAPI JSON](https://3-85-197-99.sslip.io/docs/json)
 
 - [Health](https://3-85-197-99.sslip.io/health) checks the API process. [Readiness](https://3-85-197-99.sslip.io/ready) also checks PostgreSQL, Redis and the dispatch worker heartbeat.
 - [Dispatch dashboard](https://3-85-197-99.sslip.io/ops) requires an admin token for live data. After signing in through `POST /api/auth/login`, paste the token without the Bearer prefix and choose **Refresh snapshot**.
-- See [monitoring, backups and recovery](docs/OPERATIONS.md) and the [production read test](docs/OPERATIONS.md#production-read-test). Run simulators and benchmarks on an isolated stack.
+- See [monitoring, backups and recovery](docs/OPERATIONS.md) and the [production read test](docs/OPERATIONS.md#production-read-test). Actor creation and the public test key are disabled here. The production worker uses weighted matching.
 
 ## Architecture
 
@@ -92,27 +103,12 @@ Vitest ignores the application database, Redis URL and Gemini credentials. The t
 
 ### Isolated simulator
 
-Start fresh test services, then run these commands in a separate terminal. The embedded worker is only for this isolated local evaluation. Stop it with Ctrl+C before using the test services for Vitest.
+Each invocation starts disposable PostgreSQL and Redis services, runs migrations and binds an evaluation API to loopback. No application .env is needed. Use one command at a time.
 
 ```sh
-npm run test:services
-# Only for accelerated five-second simulator jumps on disposable services
-export GPS_MAX_SPEED_KMH=3000
-export DOTENV_CONFIG_PATH=/dev/null ENABLE_EVAL_ENDPOINTS=true RUN_WORKER_IN_PROCESS=true
-export DATABASE_URL=postgresql://tomato:tomato@127.0.0.1:55432/tomato_test
-export REDIS_URL=redis://127.0.0.1:56379 HOST=127.0.0.1 PORT=3300 LLM_PROVIDER=none
-npm start
+npm run evaluate -- serve     # interactive API until Ctrl+C
+npm run evaluate -- simulate  # 300 orders over 120 seconds, 100 riders, DB checks
 ```
-
-In another terminal, choose a full smoke flow or the simulator. Start with fresh test services between runs so previous riders cannot receive offers.
-
-```sh
-BASE_URL=http://127.0.0.1:3300 CHECK_FLOW=true sh scripts/smoke.sh
-# Or, on a fresh evaluation stack
-DATABASE_URL=postgresql://tomato:tomato@127.0.0.1:55432/tomato_test npm run simulator -- --base-url http://127.0.0.1:3300 --orders 300 --riders 100 --duration-sec 120 --verify-db
-```
-
-Run `npm run test:stop` after stopping the evaluation server. The HTTP-only simulator omits `--verify-db` and needs no database credentials.
 
 By default riders poll offers every 1.5 seconds and send GPS updates every 5 seconds. Add `--stream-offers` to simulate instant inbox updates with polling fallback. Delivery spans pickup, halfway and dropoff updates. After order creation ends, the simulator allows up to 75 seconds for pending deliveries. Adjust this with `--drain-sec` for smaller fleets. Check `SIMULATOR_SUMMARY.passed` and the process exit code. Unexpected rate limits, failed requests, unfinished orders, tracking failures and invariant violations fail the run.
 

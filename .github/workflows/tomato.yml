@@ -47,6 +47,7 @@ jobs:
       - if: always()
         run: npm run test:stop
       - run: bash scripts/test-delivery.sh
+      - run: sh scripts/evaluate.sh smoke
       - name: Package and exercise the production image
         run: |
           tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"

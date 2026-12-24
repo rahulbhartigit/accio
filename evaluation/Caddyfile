@@ -1,0 +1,9 @@
+{$PUBLIC_DOMAIN} {
+    reverse_proxy api:3000
+}
+eval.{$PUBLIC_DOMAIN} {
+    request_body {
+        max_size 64KB
+    }
+    reverse_proxy judge-api:3000
+}

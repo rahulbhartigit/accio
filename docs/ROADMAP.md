@@ -1,4 +1,6 @@
-# Build Roadmap — Tomato Live (5-Day Time-Box)
+# Historical five-day plan
+
+This is the original prioritization. See [current submission checks](EVALUATION.md) and [milestones](../PROGRESS.md).
 
 [Shortage recovery](DISPATCH_ROADMAP.md#shortage-handling-after-phase-11) preserves priority for overlapping fallback searches and lets independent areas progress concurrently.
 

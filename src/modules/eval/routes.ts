@@ -12,7 +12,7 @@ const evalActorsBodySchema = z.object({
   restaurants: z.number().int().min(0).max(100).default(0),
   customers: z.number().int().min(0).max(500).default(0),
   near: z.object({
-    lat: z.number().finite().min(-90).max(90),
+    lat: z.number().finite().min(-85.05112878).max(85.05112878),
     lng: z.number().finite().min(-180).max(180),
   }),
   rider_capacity: z.number().int().min(1).max(10).default(config.RIDER_DEFAULT_CAPACITY),
@@ -41,7 +41,7 @@ function scatterOffset(nearLat: number, nearLng: number, index: number, minKm = 
   const dLat = (distanceKm * Math.cos(angle)) / 111.32;
   const cosLat = Math.max(0.1, Math.cos((nearLat * Math.PI) / 180));
   const dLng = (distanceKm * Math.sin(angle)) / (111.32 * cosLat);
-  const lat = Math.max(-90, Math.min(90, nearLat + dLat));
+  const lat = Math.max(-85.05112878, Math.min(85.05112878, nearLat + dLat));
   const lng = Math.max(-180, Math.min(180, nearLng + dLng));
   return { lat, lng };
 }
@@ -52,7 +52,12 @@ export function registerEvalRoutes(app: FastifyInstance): void {
   const typed = app.withTypeProvider<ZodTypeProvider>();
 
   typed.post('/api/eval/actors', {
-    config: { rateLimit: false },
+    config: {
+      rateLimit: {
+        max: 30, timeWindow: '1 minute',
+        keyGenerator: (request) => 'seed:' + request.ip,
+      },
+    },
     schema: {
       tags: ['eval'],
       summary: 'Seed riders, restaurants, and customers for automated evaluation (flag-gated)',

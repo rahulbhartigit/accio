@@ -73,7 +73,7 @@ Must include **`id`**, **`status`**, and **`total`** (exact brief requirement).
    - Implementation: returns `200` with exactly `{"offers": [{"offer_id": "...", "order_id": "..."}]}` for active (`CREATED` and not yet expired) offers belonging to rider `:id`. No additional offer fields are returned.
 3. **`POST /api/payments/webhook`**
    - Brief: body `{"id", "type": "payment.succeeded", "data": {"order_id", "amount"}}`, header `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`, secret `whsec_aiopen_r2_test`.
-   - Implementation: `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` on deployment; raw-body HMAC-SHA256 verified with `crypto.timingSafeEqual`.
+   - Implementation: `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` on the isolated judge deployment only. The production secret is private. Raw-body HMAC-SHA256 verified with `crypto.timingSafeEqual`.
 4. **Order JSON**: always includes `id`, `status`, and `total` at the top level on `POST /api/orders`, `GET /api/orders/:id`, and `POST /api/orders/:id/status`.
 
 ## 4. Endpoint Specifications
@@ -273,7 +273,7 @@ Returns HTTP 200 with `{ "alerts": [ { "order_id": "uuid", "rider_id": "uuid", "
 - Liveness: `200 { "status": "ok" }` (does not fail on transient DB hiccup).
 
 #### `GET /ready` (Public)
-- Readiness: pings Postgres (`SELECT 1`) + Redis (`PING`). `200 { "status": "ready", "postgres": "up", "redis": "up" }` or `503`.
+- Readiness also requires a worker heartbeat on the deployed stacks. It pings Postgres (`SELECT 1`) + Redis (`PING`). `200 { "status": "ready", "postgres": "up", "redis": "up" }` or `503`.
 
 ## Dispatch operations
 

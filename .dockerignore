@@ -13,3 +13,5 @@ coverage
 
 .osrm
 *.osm.pbf
+
+evaluation

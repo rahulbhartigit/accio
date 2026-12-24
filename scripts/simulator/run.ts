@@ -244,6 +244,7 @@ export async function runSimulation(args: Options) {
       }
     }
 
+    let sequence = 0;
     async function move() {
       const trip = trips[0];
       if (!trip) {
@@ -256,7 +257,7 @@ export async function runSimulation(args: Options) {
         position = trip.dropoff;
       }
       const ping = await json('location', path + '/location', r.token, z.object({ status: z.literal('OK') }),
-        { body: { ...position, speed_kmh: 25 } });
+        { body: { ...position, timestamp: Date.now(), sequence: ++sequence, speed_kmh: 25 } });
       if (!ping || !trip) return;
       if (trip.stage === 'pickup') {
         if (await transition(trip.id, r.token, 'PICKED_UP')) trip.stage = 'halfway';

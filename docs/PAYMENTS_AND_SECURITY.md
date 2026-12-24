@@ -5,7 +5,7 @@
 Brief contract (exact):
 - Body: `{"id", "type": "payment.succeeded", "data": {"order_id", "amount"}}`
 - Header: `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`
-- Secret on deployment: **`whsec_aiopen_r2_test`** (`PAYMENT_WEBHOOK_SECRET`)
+- Secret on the isolated evaluation deployment only: **`whsec_aiopen_r2_test`** (`PAYMENT_WEBHOOK_SECRET`)
 
 ### Step-by-Step Verification Algorithm
 

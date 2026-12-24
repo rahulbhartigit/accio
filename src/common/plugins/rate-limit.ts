@@ -44,7 +44,6 @@ export async function registerRateLimit(app: FastifyInstance): Promise<void> {
         || url === '/ready'
         || url.startsWith('/docs')
         || url === '/api/payments/webhook'
-        || url.startsWith('/api/eval/')
       );
     },
     keyGenerator: async (request) => {

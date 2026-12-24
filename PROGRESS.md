@@ -1,6 +1,6 @@
-# Stage 2 Progress
+# Tomato Live milestones
 
-[AWS release](docs/DEPLOYMENT_PLAN.md) prepared locally. 168 tests passed. The packaged release passed local HTTPS, migration, disabled eval, backup restore and worker failure/recovery checks. Public EC2, DNS, TLS and external monitoring still need setup.
+Phases 12–13 cover [submission compatibility](docs/EVALUATION.md). The [production deployment](README.md#production-demo) runs separately from the judge API. [Operations](docs/OPERATIONS.md) covers monitoring and daily restore checks. The milestones below record historical results.
 
 Phase 11 committed as `4215c0a`. The [shortage fix](docs/SHORTAGE_BENCHMARK.md) reduced median first-pass time for 1,000 orders and 100 riders from 16.208 s to 3.179 s across three pairs. All 200 slots filled and 800 orders received retry deadlines in each run.
 
@@ -8,7 +8,7 @@ Phase 11 adds rider SSE inboxes, adaptive matching windows, locally hosted road 
 
 Phase 10 committed as `4c57ffd`. The [post-phase review](docs/PROJECT_REVIEW.md) records zero npm audit findings after dependency upgrades, 145 passing tests and remaining deployment work.
 
-Phase 6 adds [weighted allocation](docs/DISPATCH_ROADMAP.md), migration 004, scoring and dispatch race tests, and a [paired benchmark](docs/DISPATCH_BENCHMARK.md). Phase 7 adds atomic GPS validation, H3 search, OSRM estimates, combined-trip limits and a [paired benchmark](docs/PHASE7_BENCHMARK.md). Phase 8 adds migration 005, durable dispatch events, dropout handling and GPS recovery. See [recovery results](docs/PHASE8_BENCHMARK.md). Phase 9 adds migration 006, min-cost matching, preparation previews, shortage estimates and simulated points. See [Phase 9 results](docs/PHASE9_BENCHMARK.md). Phase 10 is planned.
+Phase 6 adds [weighted allocation](docs/DISPATCH_ROADMAP.md), migration 004, scoring and dispatch race tests, and a [paired benchmark](docs/DISPATCH_BENCHMARK.md). Phase 7 adds atomic GPS validation, H3 search, OSRM estimates, combined-trip limits and a [paired benchmark](docs/PHASE7_BENCHMARK.md). Phase 8 adds migration 005, durable dispatch events, dropout handling and GPS recovery. See [recovery results](docs/PHASE8_BENCHMARK.md). Phase 9 adds migration 006, min-cost matching, preparation previews, shortage estimates and simulated points. See [Phase 9 results](docs/PHASE9_BENCHMARK.md).
 
 Phase 10 adds the admin dashboard, H3 supply and demand, decision inspection, invariant alerts and optional city and zone queues. See the [load and recovery comparison](docs/PHASE10_BENCHMARK.md) and the Phase 10 operations cases in `tests/integration/dispatch-race.test.ts`.
 

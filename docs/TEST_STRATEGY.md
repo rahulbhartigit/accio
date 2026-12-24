@@ -5,7 +5,7 @@ For Phase 11, follow the [Monaco setup](DISPATCH_ROADMAP.md#local-driving-times)
 See the [verified dependency baseline](PROJECT_REVIEW.md#verified-locally). Run `npm ci`, `npm audit --omit=dev` and `npm audit` before the suite. Use the locked Vitest 5 and Vite 8 pair on Node 22.12+ in the 22 series.
 
 Runner: **Vitest 5** (fast TypeScript native execution, parallel control, clean assertions).
-Use `npm run test:services` to start dedicated PostgreSQL 16 and Redis 7 containers and apply migrations. Run `npm test`, then `npm run test:stop` to discard the fixtures. Vitest uses isolated URLs and disables live Gemini requests. The persistent Neon database is reserved for application data.
+Use `npm run test:services` to start dedicated PostgreSQL 16 and Redis 7 containers and apply migrations. Run `npm test`, then `npm run test:stop` to discard the fixtures. Vitest uses isolated URLs and disables live Gemini requests. The evaluator uses separate disposable services. See [evaluation commands](EVALUATION.md).
 
 ## 1. Test Pyramid Mapped to Rubric
 
@@ -79,7 +79,7 @@ Use `npm run test:services` to start dedicated PostgreSQL 16 and Redis 7 contain
 - `skeleton.test.ts` verifies the generated authentication requirements, header parameters, error schema, webhook body, stream response and admin output.
 - `support-rate-limit.test.ts`: grounded status, delay reason `NO_RIDER_AVAILABLE`, unknown order refuses to invent status, cross-customer `403`, prompt injection ignored, `LLM_PROVIDER=none` fallback works (`mode: "fallback"`).
 - `eval.integration.test.ts`: returns `404` when `ENABLE_EVAL_ENDPOINTS=false`; exact response shape when `true`.
-- `rate-limit.integration.test.ts`: burst over limit on `/api/support/ask` returns `429 RATE_LIMITED` + `Retry-After` + `X-RateLimit-*` headers; `/api/payments/webhook` and `/api/eval/*` are exempt.
+- `rate-limit.integration.test.ts`: burst over limit on `/api/support/ask` returns `429 RATE_LIMITED` + `Retry-After` + `X-RateLimit-*` headers; `/api/payments/webhook` is exempt. Actor creation is independently limited to 30 requests per source IP per minute.
 
 ## 3. Simulator Design — G2 (`scripts/simulator.ts`)
 

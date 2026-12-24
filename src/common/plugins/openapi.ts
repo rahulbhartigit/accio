@@ -24,7 +24,7 @@ function documentOperation(path: string, operation: OpenAPIV3.OperationObject) {
   if (protectedRoute) operation.security = [{ BearerAuth: [] }];
 
   const codes = [400, 500];
-  if (!evaluation && !webhook) codes.push(429);
+  if (!webhook) codes.push(429);
   if (protectedRoute) codes.push(401, 403);
   if (webhook || path === '/api/auth/login') codes.push(401);
   if (webhook || path.includes('{') || path === '/api/orders') codes.push(404);

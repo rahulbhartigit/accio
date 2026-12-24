@@ -1,11 +1,11 @@
 # Requirements Traceability Matrix — Tomato Live
 
-Canonical mapping of every brief requirement, test hook, required endpoint, walkthrough question, and evaluation rubric item.
+Mapped against the supplied Software Engineer (Backend) Build brief. Use the [judge API](EVALUATION.md) for automated checks.
 
 **Priority legend:** `P0` mandatory · `P1` good-to-have · `P2` bonus  
 **Status legend** — LOCAL indicates implemented locally, VERIFY requires external confirmation, DOCUMENTED identifies walkthrough material and DEFERRED marks optional work. See the [release review](PROJECT_REVIEW.md) for outstanding checks.
 
-For a strict nearest-rider evaluation set `DISPATCH_STRATEGY=nearest_available` on the worker. The default weighted strategy may select a farther rider. Both strategies have race tests. The local support suite uses deterministic answers and mocked provider calls.
+The judge worker runs `DISPATCH_STRATEGY=nearest_available`. The separate weighted production demo may select a farther rider. Both strategies have race tests. The local support suite uses deterministic answers and mocked provider calls.
 
 ## 1. Core Requirements (M1–M7), Good-to-Have (G1–G2), Bonus
 
@@ -20,7 +20,7 @@ For a strict nearest-rider evaluation set `DISPATCH_STRATEGY=nearest_available` 
 | M7 | AI support `POST /api/support/ask` grounded via tool calls (never invents status) + delay-reason classification for ops | 10 | `support-ai` | `POST /api/support/ask`, `GET /api/admin/orders/:id/delays` | `support-rate-limit.test.ts`: unknown order refuses to invent status, real order matches DB status/ETA, prompt injection ignored, LLM disabled uses deterministic fallback, delay reasons classified into fixed enum | P0 | LOCAL |
 | G1 | Integration tests for dispatch races | 10 (eng) | `dispatch` | N/A (`tests/integration/`) | `dispatch-race.test.ts` runs against real Postgres + Redis locally | P1 | LOCAL |
 | G2 | Simulator script: 200 orders + 100 moving riders (extensible to 300 orders / 2 min for eval scale) | 10 (eng) | `eval` (client) | Uses `/api/eval/actors`, `/api/orders`, `/api/payments/webhook`, `/api/orders/:id/status`, `/api/riders/:id/location`, `/api/riders/:id/offers`, `/api/riders/:id/offers/:offerId/accept` | `scripts/simulator.ts` outputs p50/p95/p99 assignment latency, double-assignment count (0), capacity violations (0), completed deliveries | P1 | LOCAL |
-| B1 | **Bonus (Selected):** Distributed Redis-backed rate limiting with `429` + `Retry-After` + `X-RateLimit-*` headers | +30 (any) | `common` | Global Fastify plugin (with exemptions for `/health`, `/api/payments/webhook`, `/api/eval/*`) | `support-rate-limit.test.ts`: burst past threshold returns `429 RATE_LIMITED` with `Retry-After`; simulator & eval routes not throttled | P2 | LOCAL |
+| B1 | **Bonus (Selected):** Distributed Redis-backed rate limiting with `429` + `Retry-After` + `X-RateLimit-*` headers | +30 (any) | `common` | Global Fastify plugin (with health and webhook exemptions and a separate actor creation limit) | `support-rate-limit.test.ts`: burst past threshold returns `429 RATE_LIMITED` with `Retry-After`; simulator & eval routes not throttled | P2 | LOCAL |
 | B2 | Bonus (Deferred): Surge-aware assignment (fee/score multiplier by demand/supply ratio in radius) | +30 (any) | `dispatch` | `GET /api/admin/metrics/dispatch` | Shortage points are simulated. No surge fee is applied. | P2 | DEFERRED |
 | B3 | Combined trips for a rider | +30 (any) | `dispatch` | Worker eligibility and reservations | Phase 9 capacity, food wait and detour checks in `dispatch-race.test.ts`. No multi-stop navigation UI. | P2 | LOCAL |
 
@@ -32,7 +32,7 @@ For a strict nearest-rider evaluation set `DISPATCH_STRATEGY=nearest_available` 
 | H2 | `GET /api/riders/:id/offers` returns `{"offers": [{"offer_id", "order_id"}]}` for that rider | 20 | `dispatch` | `GET /api/riders/:id/offers` | `dispatch-race.test.ts`: returns active (`CREATED`) offers with exactly `offer_id` and `order_id` keys | P0 | LOCAL |
 | H3 | Payment webhook at `POST /api/payments/webhook`, body `{"id", "type": "payment.succeeded", "data": {"order_id", "amount"}}`, header `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`, secret `whsec_aiopen_r2_test` | 10 | `payments` | `POST /api/payments/webhook`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` | `orders-payments.test.ts` + `scripts/smoke.sh` against live URL | P0 | LOCAL |
 | H4 | Order JSON includes `id`, `status`, and `total` | 15 | `orders` | `POST /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/status` | Schema assertion in `orders-payments.test.ts` and `smoke.sh` | P0 | LOCAL |
-| H5 | Public GitHub repo created **after** brief unlocks | 10 (eng) | repo | GitHub | Manual check before submission | P0 | VERIFY |
+| H5 | Public GitHub repo created **after** brief unlocks | 10 (eng) | repo | GitHub | Confirmed public, created 2026-12-21 11:26:53 UTC. Compare with the official unlock time. | P0 | VERIFY |
 | H6 | OpenAPI docs at `/docs` | 10 (eng) | `common` | `GET /docs`, `GET /docs/json` | `smoke.sh`: HTTP 200 on `/docs` and valid OpenAPI JSON at `/docs/json` | P0 | LOCAL |
 
 ## 3. Required Endpoints
