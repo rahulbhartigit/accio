@@ -1,6 +1,8 @@
 # Tomato Live
 
-Backend for restaurant order dispatch and live rider tracking. Built with Node 22, TypeScript (strict), Fastify 5, Zod, PostgreSQL, Redis 7, and BullMQ.
+Tomato Live assigns paid restaurant orders to riders and streams delivery progress to customers. A Fastify API validates requests, a BullMQ worker makes offers asynchronously, and PostgreSQL enforces assignment and capacity limits. Redis handles rider positions, queues and live updates.
+
+[Evaluator guide](docs/EVALUATION.md) · [Postman collection](postman/Tomato-Live.postman_collection.json) · [Architecture diagrams](docs/ARCHITECTURE.md) · [Requirements matrix](docs/REQUIREMENTS_MATRIX.md) · [API contract](docs/API_CONTRACT.md)
 
 ## Automated evaluation
 
@@ -8,12 +10,17 @@ Backend for restaurant order dispatch and live rider tracking. Built with Node 2
 
 Use synthetic data only. This public sandbox has its own PostgreSQL, Redis and JWT key. It enables `POST /api/eval/actors`, uses the prescribed mock payment secret `whsec_aiopen_r2_test` and offers each READY order to the nearest eligible rider. See the [evaluation guide](docs/EVALUATION.md) for the exact contract and walkthrough.
 
-From a clean checkout with Node.js 22.12+, Docker Compose and curl, run the full flow on a fresh local stack.
+### Try one delivery
+
+- **Postman** — Import the [collection](postman/Tomato-Live.postman_collection.json) and [public evaluator environment](postman/Public-evaluator.postman_environment.json). Select **Tomato Live public evaluator** and run **Order lifecycle** once. It creates fresh accounts, signs the payment, waits for an offer and checks delivery and support. Without an environment the collection targets a [local evaluator](docs/EVALUATION.md#postman-walkthrough).
+- **Command line** — From a clean checkout with Node.js 22.12+, Docker Compose and curl, run the full flow on a fresh local stack.
 
 ```sh
 npm ci
 npm run evaluate
 ```
+
+To watch ETA updates, follow the [live tracking walkthrough](docs/EVALUATION.md#watch-live-tracking). For the local concurrency scenario run `npm run evaluate -- simulate`. The [recorded run](docs/EVALUATION.md#verification-evidence) delivered 300 orders with 100 riders, zero double assignments and zero capacity violations. The observed p95 time from READY submission to accepted assignment was 1.43 seconds. Production throughput remains unmeasured by this test.
 
 ## Production demo
 
@@ -27,19 +34,25 @@ API base URL `https://3-85-197-99.sslip.io` · [Swagger UI](https://3-85-197-99.
 
 ```mermaid
 flowchart LR
-    Clients --> API
-    API --> PostgreSQL
-    API --> Redis
-    Worker --> PostgreSQL
-    Worker --> Redis
-    Redis -->|Tracking events| API
-    API -->|SSE| Clients
-    Worker -->|Optional road estimates| OSRM
+    Client[Customer and restaurant] --> API[Fastify API]
+    Rider -->|GPS and decisions| API
+    API -->|Order and event in one transaction| PG[(PostgreSQL)]
+    PG --> Relay[Outbox relay]
+    Relay --> Queue[BullMQ]
+    Queue --> Worker[Dispatch worker]
+    API -->|GPS| Geo[(Redis GEO and H3)]
+    Geo -->|Nearby riders| Worker
+    Worker -->|Reserve capacity and write offer| PG
+    API -->|Offer inbox| Rider
+    Relay --> Events[Redis Streams and Pub/Sub]
+    API -->|Position and ETA| Events
+    Events --> Hub[SSE gateway]
+    Hub -->|Order updates| Client
 ```
 
-- **API process (`src/server.ts`)**: auth, orders & strict state machine, raw-body HMAC payment webhooks, Redis GEO location ingestion, SSE tracking hub (multiplexed Redis subscriber with `Last-Event-ID` resume), grounded AI support, admin metrics/delays, flag-gated eval actor hook, and Redis-backed rate limiting (bonus B1).
-- **Worker process (`src/worker.ts`)**: BullMQ `dispatch-order` and `offer-timeout` processors plus a 5s Postgres safety sweeper (overdue offers, orphaned `READY` orders, offline rider cleanup, sampled location history flushing).
-- **Source of truth**: PostgreSQL enforces double-assignment prevention, capacity bounds (`CHECK (active_load >= 0 AND active_load <= capacity)`), partial unique indexes, idempotency keys, and webhook replay protection.
+A customer creates a `PLACED` order. A signed payment unlocks restaurant acceptance. Marking it `READY` triggers dispatch. The worker reserves one capacity slot during a 30-second offer. Accepting assigns the rider while the order stays `READY` until pickup. The assigned rider sends `PICKED_UP` and `DELIVERED`.
+
+The [architecture guide](docs/ARCHITECTURE.md) shows the transaction boundaries, expiry race, GPS path and reconnect behavior. The [state machine](src/modules/orders/state-machine.ts) defines role-specific cancellation rules.
 
 ## Local development
 
@@ -62,7 +75,7 @@ Host commands such as `npm run dev` and `npm run migrate` use the local `DATABAS
 
 ## AWS deployment
 
-For automatic deployment on pushes to main, follow the [one-time GitHub Actions setup](docs/CONTINUOUS_DEPLOYMENT.md).
+The [isolated evaluator](evaluation/compose.yml) has a separate release. For automatic production deployment on relevant pushes to main, follow the [one-time GitHub Actions setup](docs/CONTINUOUS_DEPLOYMENT.md).
 
 Follow the [AWS deployment and recovery guide](docs/DEPLOYMENT_PLAN.md) to package the API and worker, configure HTTPS, set a budget and test readiness. For the January demo, the default stack runs PostgreSQL and Redis privately on EC2. The optional `--neon` mode uses a separate Neon database. The five-second worker sweep keeps Neon compute active. No records are copied between environments.
 
@@ -75,7 +88,7 @@ Follow the [AWS deployment and recovery guide](docs/DEPLOYMENT_PLAN.md) to packa
 - `GET /api/riders/:id/offers` (exact `{"offers": [{"offer_id", "order_id"}]}`)
 - `POST /api/riders/:id/offers/:offerId/accept`, `POST /api/riders/:id/offers/:offerId/decline`
 - `GET /api/orders/:id/track` (SSE; customer owner or admin; Bearer or `?token=`)
-- `POST /api/support/ask` (Gemini selects the most relevant tool. Server-side facts supply the answer. Use `LLM_PROVIDER=none` for offline answers)
+- `POST /api/support/ask` (The evaluator uses deterministic tools. Optional model adapters select tools while the server supplies order facts)
 - `GET /api/admin/orders/:id/delays`, `GET /api/admin/metrics/dispatch`
 - `POST /api/eval/actors` (enabled only when `ENABLE_EVAL_ENDPOINTS=true`, else `404`)
 
@@ -114,7 +127,7 @@ By default riders poll offers every 1.5 seconds and send GPS updates every 5 sec
 
 ### Live offers and routing
 
-Riders can subscribe to [their own offer stream](docs/API_CONTRACT.md#rider-offer-stream) at `GET /api/riders/:id/offers/stream`. Adaptive batching is enabled by default. See [Phase 11 settings and local OSRM setup](docs/DISPATCH_ROADMAP.md#phase-11--faster-rider-notification-and-load-testing). Run `npm run benchmark:phase11` for a paired end-to-end comparison or `npm run benchmark:stress` for first-pass overload through 10,000 orders. See [results and methodology](docs/PHASE11_BENCHMARK.md).
+Riders can subscribe to [their own offer stream](docs/API_CONTRACT.md#rider-offer-stream) at `GET /api/riders/:id/offers/stream`. Weighted dispatch uses adaptive batching by default. The evaluator disables batching. See [Phase 11 settings and local OSRM setup](docs/DISPATCH_ROADMAP.md#phase-11--faster-rider-notification-and-load-testing). Run `npm run benchmark:phase11` for a paired end-to-end comparison or `npm run benchmark:stress` for first-pass overload through 10,000 orders. See [results and methodology](docs/PHASE11_BENCHMARK.md).
 
 Use `npm run benchmark:shortage` for three repeated comparisons with Phase 11. See [shortage results](docs/SHORTAGE_BENCHMARK.md) for first-pass throughput, capacity and retries.
 

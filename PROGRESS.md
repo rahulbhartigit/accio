@@ -1,6 +1,8 @@
 # Tomato Live milestones
 
-Phases 12–13 cover [submission compatibility](docs/EVALUATION.md). The [production deployment](README.md#production-demo) runs separately from the judge API. [Operations](docs/OPERATIONS.md) covers monitoring and daily restore checks. The milestones below record historical results.
+Phase 14 adds the [Postman collection](postman/Tomato-Live.postman_collection.json), [evaluator walkthrough](docs/EVALUATION.md#postman-walkthrough) and [architecture diagrams](docs/ARCHITECTURE.md). Three local Newman iterations passed all 100 assertions across 58 requests, including inbox retries. Counts vary with asynchronous dispatch.
+
+Phases 12–13 (`2126004`) cover [submission compatibility](docs/EVALUATION.md). The [production deployment](README.md#production-demo) runs separately from the judge API. [Operations](docs/OPERATIONS.md) covers monitoring and daily restore checks. The milestones below record historical results.
 
 Phase 11 committed as `4215c0a`. The [shortage fix](docs/SHORTAGE_BENCHMARK.md) reduced median first-pass time for 1,000 orders and 100 riders from 16.208 s to 3.179 s across three pairs. All 200 slots filled and 800 orders received retry deadlines in each run.
 

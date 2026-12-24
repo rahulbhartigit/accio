@@ -1,0 +1,817 @@
+{
+  "info": {
+    "name": "Tomato Live",
+    "description": "Run Order lifecycle in sequence. Defaults to npm run evaluate -- serve. Select the public evaluator environment only for synthetic testing. See docs/EVALUATION.md for SSE.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://127.0.0.1:3300"
+    }
+  ],
+  "item": [
+    {
+      "name": "Order lifecycle",
+      "item": [
+        {
+          "name": "Check readiness",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/ready",
+            "header": []
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Seed actors",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/eval/actors",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"riders\":1,\"restaurants\":1,\"customers\":1,\"near\":{\"lat\":{{lat}},\"lng\":{{lng}}},\"rider_capacity\":2}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const v = pm.collectionVariables;",
+                  "v.set('runId', pm.variables.replaceIn('{{$guid}}'));",
+                  "v.set('lat', (20 + Math.random()*10).toFixed(6));",
+                  "v.set('lng', (70 + Math.random()*10).toFixed(6));",
+                  "v.set('polls', 0);",
+                  "['orderId','offerId','riderId','restaurantId','customerToken','restaurantToken','riderToken'].forEach(k => v.unset(k));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 201', () => pm.response.to.have.status(201));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();",
+                  "pm.test('One token per role and capacity two', () => {",
+                  "  for (const role of ['customer','restaurant','rider']) {",
+                  "    const actor = tomatoResult[role+'s'][0];",
+                  "    pm.expect(actor.token).to.be.a('string').and.not.empty;",
+                  "    v.set(role+'Token', actor.token);",
+                  "    if (role !== 'customer') v.set(role+'Id', actor.id);",
+                  "  }",
+                  "  pm.expect(tomatoResult.riders[0].capacity).to.equal(2);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Place order",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/orders",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"restaurant_id\":\"{{restaurantId}}\",\"total\":25000}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "Idempotency-Key",
+                "value": "{{runId}}"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{customerToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 201', () => pm.response.to.have.status(201));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();",
+                  "pm.test('PLACED with original total and ID', () => {",
+                  "  pm.expect(tomatoResult).to.include({status:'PLACED', total:25000});",
+                  "  pm.expect(tomatoResult.id).to.be.a('string').and.not.empty;",
+                  "  v.set('orderId', tomatoResult.id);",
+                  "  v.set('pickupLat', tomatoResult.pickup.lat);",
+                  "  v.set('pickupLng', tomatoResult.pickup.lng);",
+                  "  v.set('movingLat', (tomatoResult.pickup.lat + 0.0001).toFixed(6));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Retry same order",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/orders",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"restaurant_id\":\"{{restaurantId}}\",\"total\":25000}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "Idempotency-Key",
+                "value": "{{runId}}"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{customerToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 201', () => pm.response.to.have.status(201));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();",
+                  "pm.test('PLACED with original total and ID', () => {",
+                  "  pm.expect(tomatoResult).to.include({status:'PLACED', total:25000});",
+                  "  pm.expect(tomatoResult.id).to.be.a('string').and.not.empty;",
+                  "  pm.expect(tomatoResult.id).to.equal(v.get('orderId'));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reject unpaid acceptance",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/orders/{{orderId}}/status",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"status\":\"ACCEPTED\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{restaurantToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 409', () => pm.response.to.have.status(409));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();",
+                  "pm.test('Payment gate', () => pm.expect(tomatoResult.error.code).to.equal('PAYMENT_REQUIRED'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reject forged signature",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/payments/webhook",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"evt_{{runId}}\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"{{orderId}}\",\"amount\":25000}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "X-Signature",
+                "value": "{{signature}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const t = Math.floor(Date.now()/1000);",
+                  "const raw = pm.variables.replaceIn(pm.request.body.raw);",
+                  "const digest = '0'.repeat(64);",
+                  "pm.variables.set('signature', 't='+t+',v1='+digest);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 401', () => pm.response.to.have.status(401));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Apply payment",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/payments/webhook",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"evt_{{runId}}\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"{{orderId}}\",\"amount\":25000}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "X-Signature",
+                "value": "{{signature}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const t = Math.floor(Date.now()/1000);",
+                  "const raw = pm.variables.replaceIn(pm.request.body.raw);",
+                  "const digest = require('crypto-js').HmacSHA256(t+'.'+raw, 'whsec_aiopen_r2_test').toString();",
+                  "pm.variables.set('signature', 't='+t+',v1='+digest);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();",
+                  "pm.test('Payment applied', () => pm.expect(tomatoResult.status).to.equal('applied'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Replay payment",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/payments/webhook",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"evt_{{runId}}\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"{{orderId}}\",\"amount\":25000}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "X-Signature",
+                "value": "{{signature}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const t = Math.floor(Date.now()/1000);",
+                  "const raw = pm.variables.replaceIn(pm.request.body.raw);",
+                  "const digest = require('crypto-js').HmacSHA256(t+'.'+raw, 'whsec_aiopen_r2_test').toString();",
+                  "pm.variables.set('signature', 't='+t+',v1='+digest);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();",
+                  "pm.test('Payment duplicate', () => pm.expect(tomatoResult.status).to.equal('duplicate'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "ACCEPTED",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/orders/{{orderId}}/status",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"status\":\"ACCEPTED\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{restaurantToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();",
+                  "pm.test('Transition recorded', () => pm.expect(tomatoResult.status).to.equal('ACCEPTED'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Check in at pickup",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/riders/{{riderId}}/location",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"lat\":{{pickupLat}},\"lng\":{{pickupLng}}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{riderToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "READY",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/orders/{{orderId}}/status",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"status\":\"READY\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{restaurantToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();",
+                  "pm.test('Transition recorded', () => pm.expect(tomatoResult.status).to.equal('READY'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Poll rider inbox",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/riders/{{riderId}}/offers",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{riderToken}}"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();",
+                  "const offer = tomatoResult.offers.find(x => x.order_id === v.get('orderId'));",
+                  "const attempt = Number(v.get('polls')) + 1;",
+                  "v.set('polls', attempt);",
+                  "if (!offer && attempt < 20) {",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "  setTimeout(() => {}, 500);",
+                  "} else {",
+                  "  pm.test('Matching offer within 20 polls', () => {",
+                  "    pm.expect(offer).to.have.keys('offer_id','order_id');",
+                  "    v.set('offerId', offer.offer_id);",
+                  "  });",
+                  "  if (!offer) pm.execution.setNextRequest(null);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Accept offer",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/riders/{{riderId}}/offers/{{offerId}}/accept",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{riderToken}}"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "PICKED_UP",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/orders/{{orderId}}/status",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"status\":\"PICKED_UP\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{riderToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();",
+                  "pm.test('Transition recorded', () => pm.expect(tomatoResult.status).to.equal('PICKED_UP'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Publish tracking fix",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/riders/{{riderId}}/location",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"lat\":{{movingLat}},\"lng\":{{pickupLng}}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{riderToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Why is it late?",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/support/ask",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"order_id\":\"{{orderId}}\",\"question\":\"Why is it late?\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{customerToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();",
+                  "pm.test('Tools report the current order', () => {",
+                  "  pm.expect(tomatoResult.order_id).to.equal(v.get('orderId'));",
+                  "  pm.expect(tomatoResult.grounded_data).to.include({found:true, status:'PICKED_UP'});",
+                  "  pm.expect(tomatoResult.tools_used).to.be.an('array').and.not.empty;",
+                  "  pm.expect(tomatoResult.answer).to.be.a('string').and.not.empty;",
+                  "  pm.expect(tomatoResult.delay_reason).to.equal(tomatoResult.grounded_data.delay_reason);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "DELIVERED",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/orders/{{orderId}}/status",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"status\":\"DELIVERED\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{riderToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();",
+                  "pm.test('Transition recorded', () => pm.expect(tomatoResult.status).to.equal('DELIVERED'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Verify final order",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/orders/{{orderId}}",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{customerToken}}"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();",
+                  "pm.test('Paid and delivered by the offered rider', () => {",
+                  "  pm.expect(tomatoResult).to.include({id:v.get('orderId'), total:25000, status:'DELIVERED',",
+                  "    payment_status:'SUCCEEDED', assigned_rider_id:v.get('riderId')});",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Where is my order?",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/support/ask",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"order_id\":\"{{orderId}}\",\"question\":\"Where is my order?\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{customerToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const v = pm.collectionVariables;",
+                  "const tomatoResult = pm.response.json();",
+                  "pm.test('Tools report the current order', () => {",
+                  "  pm.expect(tomatoResult.order_id).to.equal(v.get('orderId'));",
+                  "  pm.expect(tomatoResult.grounded_data).to.include({found:true, status:'DELIVERED'});",
+                  "  pm.expect(tomatoResult.tools_used).to.be.an('array').and.not.empty;",
+                  "  pm.expect(tomatoResult.answer).to.be.a('string').and.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
