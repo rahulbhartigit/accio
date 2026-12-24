@@ -1,3 +1,4 @@
+import { config } from '../config.js';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../db.js';
@@ -27,6 +28,7 @@ export async function registerHealthRoutes(app: FastifyInstance): Promise<void> 
         200: readinessResponse,
         503: z.object({
           status: z.literal('not_ready'),
+          worker: z.literal('down').optional(),
           postgres: z.enum(['up', 'down']),
           redis: z.enum(['up', 'down']),
         }),
@@ -40,13 +42,17 @@ export async function registerHealthRoutes(app: FastifyInstance): Promise<void> 
     } catch {
       postgres = 'down';
     }
+    let workerMissing = false;
     try {
       await redis.ping();
+      if (config.REQUIRE_WORKER_HEARTBEAT) {
+        workerMissing = !(await redis.exists('dispatch:worker:heartbeat'));
+      }
     } catch {
       redisStatus = 'down';
     }
-    if (postgres === 'down' || redisStatus === 'down') {
-      return reply.code(503).send({ status: 'not_ready' as const, postgres, redis: redisStatus });
+    if (postgres === 'down' || redisStatus === 'down' || workerMissing) {
+      return reply.code(503).send({ status: 'not_ready' as const, ...(workerMissing && {worker:'down' as const}), postgres, redis: redisStatus });
     }
     return { status: 'ready' as const, postgres, redis: redisStatus };
   });

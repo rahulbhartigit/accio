@@ -163,3 +163,13 @@ docker compose -f docker-compose.yml -f compose.osrm.yml -f compose.routing.yml 
 ```
 
 The host endpoint is loopback-only on port 5001. Keep graph directories outside Git and Docker build contexts. For an external trusted OSRM server set `OSRM_URL` on the worker instead. Omit the overlays and leave the URL empty to run without routing. No production coordinates were sent to a hosted provider in these tests.
+
+## Shortage handling after Phase 11
+
+The matcher still tries all planned reservations first. Orders with no proposed rider and orders whose plan conflicted then repeat the normal live search. Phase 11 awaited every fallback in sequence, including independent areas. A lock wait, route timeout or slow retry publication could block an entire window.
+
+The worker now compares each fallback pickup to earlier pickups in READY time and ID order. For each earlier pickup within twice the maximum configured search radius, it waits for that fallback to finish. With the default radius steps, pickups at most 30 km apart remain ordered. This conservative bound covers radius expansion and does not depend on H3 partitions or a stale list of riders. A pickup overlapping two earlier searches waits for both. Distances use the same great-circle helper as ETA estimates.
+
+The worker window already bounds concurrency to its available slots and at most 32 jobs. A fully overlapping window remains serial. Separate windows still rely on database locks and unique constraints. The scheduler waits for independent work to settle before propagating a failure to BullMQ. A dependent search cannot jump ahead of a failed predecessor. All retries retain live eligibility, priority, capacity and deadline checks. Empty preview rankings skip the preparation hint lookup, and empty candidate lists skip the rider lock query.
+
+See the [repeated Phase 11 comparison](SHORTAGE_BENCHMARK.md). This change requires no migration or configuration change.

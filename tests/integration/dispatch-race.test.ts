@@ -869,6 +869,71 @@ describe('G1 Dispatch correctness & race tests', () => {
     expect((await getOrderById(recent,z.cust.id,'customer')).incentive_points).toBe(5);
   });
 
+  it('lets a distant shortage commit while an older overlapping fallback is locked', async () => {
+    const west = await zone(-43);
+    const east = await zone(-44);
+    const first = await west.ready();
+    const neighbor = await west.ready(0.01);
+    const distant = await east.ready();
+    await db.query("UPDATE orders SET ready_at=now()-interval '1 minute' WHERE id=$1",[first]);
+    const lock = await db.connect();
+    let batch: Promise<void> | undefined;
+    try {
+      await lock.query('BEGIN');
+      await lock.query('SELECT id FROM orders WHERE id=$1 FOR UPDATE',[first]);
+      batch = processDispatchBatch([neighbor,distant,first]);
+      await vi.waitFor(async () => {
+        const result = await db.query(
+          'SELECT id FROM orders WHERE id=ANY($1::uuid[]) AND next_dispatch_at IS NOT NULL',
+          [[first,neighbor,distant]],
+        );
+        expect(result.rows).toEqual([{id:distant}]);
+      },{timeout:4000});
+    } finally {
+      await lock.query('ROLLBACK');
+      lock.release();
+      await batch;
+    }
+    const outcome = await db.query(
+      'SELECT id,dispatch_attempts FROM orders WHERE id=ANY($1::uuid[]) ORDER BY ready_at',
+      [[first,neighbor]],
+    );
+    expect(outcome.rows).toEqual([{id:first,dispatch_attempts:1},{id:neighbor,dispatch_attempts:1}]);
+  });
+
+  it('records each shortage once across independent areas and uses newly available capacity on retry', async () => {
+    const west = await zone(-41);
+    const east = await zone(-42);
+    const full = await west.rider();
+    const held = await west.ready();
+    expect((await processDispatchJob(held)).riderId).toBe(full.id);
+    const ids = [await west.ready(),await east.ready(),await west.ready(),await east.ready()];
+    const replay = [...ids,ids[0]!];
+    await Promise.all([processDispatchBatch(replay),processDispatchBatch([...ids].reverse())]);
+    const state = await db.query(`
+      SELECT dispatch_attempts, shortage_minutes, incentive_points, next_dispatch_at IS NOT NULL AS queued,
+        (SELECT count(*)::int FROM order_outbox e WHERE e.order_id=o.id
+          AND e.payload->>'reason'='RIDER_SHORTAGE' AND e.published_at IS NOT NULL) AS events
+      FROM orders o WHERE id=ANY($1::uuid[])`,[ids]);
+    expect(state.rows).toHaveLength(4);
+    for (const row of state.rows) expect(row).toEqual({
+      dispatch_attempts:1, shortage_minutes:1, incentive_points:5, queued:true, events:1,
+    });
+    const queued = await getDispatchQueue().getJobs(['delayed','waiting']);
+    for (const id of ids) {
+      expect(queued.filter(job => job.data.orderId === id && job.data.reason === 'RETRY')).toHaveLength(1);
+    }
+    const fresh = await east.rider();
+    const older = ids[1]!;
+    await db.query("UPDATE orders SET ready_at=now()-interval '2 minutes' WHERE id=$1",[older]);
+    await Promise.all(ids.map(makeRetryDue));
+    await processDispatchBatch([...ids].reverse());
+    const offers = await db.query('SELECT rider_id,order_id FROM offers WHERE order_id=ANY($1::uuid[])',[ids]);
+    expect(offers.rows).toEqual([{rider_id:fresh.id,order_id:older}]);
+    const loads = await db.query('SELECT active_load FROM riders WHERE id=ANY($1::uuid[])',[[full.id,fresh.id]]);
+    expect(loads.rows).toEqual([{active_load:1},{active_load:1}]);
+  });
+
   it('publishes bounded shortage ETAs without immediate redispatch and clears them on acceptance', async () => {
     const z = await zone(-16);
     const id = await z.ready();

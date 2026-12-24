@@ -1,5 +1,7 @@
 # Phase 11 dispatch measurements
 
+Follow-up — the [shortage benchmark](SHORTAGE_BENCHMARK.md) compares this release with independent fallback searches in disjoint areas. Those results use the committed Phase 11 baseline.
+
 **Rider acceptance was faster in both local comparisons.** Under bursts, p95 assignment fell from 1,706 to 518 ms (69.6%). The corresponding offer timestamp moved later by 36 ms. Use streaming to reduce time waiting for the rider client to notice an offer. These runs do not establish that the matching solver got faster.
 
 ## End-to-end comparisons

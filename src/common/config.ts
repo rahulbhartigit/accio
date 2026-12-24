@@ -1,3 +1,4 @@
+import { checkProduction } from './production.js';
 import 'dotenv/config';
 import { z } from 'zod';
 
@@ -82,12 +83,14 @@ const envSchema = z.object({
   RATE_LIMIT_DEFAULT_PER_MIN: z.coerce.number().int().min(1).default(120),
   RATE_LIMIT_LOCATION_PER_MIN: z.coerce.number().int().min(1).default(30),
   RATE_LIMIT_SUPPORT_PER_MIN: z.coerce.number().int().min(1).default(20),
-  CORS_ORIGIN: z.string().default('*'),
+  CORS_ORIGIN: z.string().default(process.env.NODE_ENV === 'production' ? 'disabled' : '*'),
+  TRUST_PROXY_HOP: boolFromEnv(false),
+  REQUIRE_WORKER_HEARTBEAT: boolFromEnv(false),
 });
 
 const result = envSchema.safeParse(process.env);
 if (!result.success) {
-  throw new Error(`Invalid environment configuration: ${result.error.message}`);
+  throw new Error(`Invalid environment fields: ${result.error.issues.map(issue => issue.path.join(".")).join(", ")}`);
 }
 
 if (result.data.DISPATCH_STRATEGY === 'weighted_greedy' &&
@@ -95,9 +98,7 @@ if (result.data.DISPATCH_STRATEGY === 'weighted_greedy' &&
   throw new Error('At least one dispatch weight must be positive');
 }
 
-if (result.data.NODE_ENV === 'production' && result.data.JWT_SECRET === 'dev-only-change-this-secret-before-deploy-please') {
-  throw new Error('JWT_SECRET must be overridden in production');
-}
+checkProduction(result.data);
 
 if (result.data.DISPATCH_WORKER_ZONE >= result.data.DISPATCH_ZONES) {
   throw new Error('DISPATCH_WORKER_ZONE must be -1 or a configured zone index');

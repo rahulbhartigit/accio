@@ -2,7 +2,7 @@ import { allZones, queueName } from './partitions.js';
 import { createWindow } from './window.js';
 import { Worker } from 'bullmq';
 import { config } from '../../common/config.js';
-import { getBullMqConnectionOptions } from '../../common/redis.js';
+import { redis, getBullMqConnectionOptions } from '../../common/redis.js';
 import {
   OFFER_TIMEOUT_QUEUE_NAME,
   type DispatchJobData,
@@ -57,6 +57,11 @@ export function startDispatchWorkers(options?: {
     sweepTimer = setInterval(() => {
       if (sweeping) return;
       sweeping = runSweeperTick()
+        .then(async () => {
+          if (config.REQUIRE_WORKER_HEARTBEAT && dispatch.every(({worker}) => worker.isRunning()) && timeoutWorker.isRunning()) {
+            await redis.set('dispatch:worker:heartbeat', 'ok', 'PX', Math.max(30000, sweeperIntervalMs * 6));
+          }
+        })
         .catch((error) => console.error('Sweeper tick failed', error))
         .finally(() => {
           sweeping = undefined;

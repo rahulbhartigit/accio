@@ -1,0 +1,74 @@
+# Overlay for a dedicated EC2 Compose project. Only Caddy publishes ports.
+x-logs: &logs
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+x-runtime: &runtime
+  image: tomato-live:${RELEASE:?Set RELEASE}
+  pull_policy: never
+  init: true
+  logging: *logs
+  stop_grace_period: 40s
+  security_opt: ["no-new-privileges:true"]
+x-settings: &settings
+  NODE_ENV: production
+  DATABASE_URL: postgresql://tomato:${PG_PASSWORD:?Generate PG_PASSWORD}@postgres:5432/tomato
+  REDIS_URL: redis://redis:6379/1
+  JWT_SECRET: "${JWT_SECRET:?Generate JWT_SECRET}"
+  PAYMENT_WEBHOOK_SECRET: "${PAYMENT_WEBHOOK_SECRET:?Generate PAYMENT_WEBHOOK_SECRET}"
+  ENABLE_EVAL_ENDPOINTS: "false"
+  RATE_LIMIT_ENABLED: "true"
+  CORS_ORIGIN: "${CORS_ORIGIN:-disabled}"
+  REQUIRE_WORKER_HEARTBEAT: "true"
+services:
+  postgres:
+    ports: !reset []
+    restart: unless-stopped
+    logging: *logs
+    environment:
+      POSTGRES_PASSWORD: "${PG_PASSWORD:?Generate PG_PASSWORD}"
+  redis:
+    ports: !reset []
+    restart: unless-stopped
+    logging: *logs
+  migrate:
+    <<: *runtime
+    build: !reset null
+    environment: *settings
+  api:
+    <<: *runtime
+    build: !reset null
+    command: ["node","dist/src/server.js"]
+    ports: !reset []
+    environment:
+      <<: *settings
+      TRUST_PROXY_HOP: "true"
+      SSE_MAX_CONNECTIONS_GLOBAL: "${SSE_MAX_CONNECTIONS_GLOBAL:-500}"
+      NODE_OPTIONS: --network-family-autoselection-attempt-timeout=2000 --max-old-space-size=320
+  worker:
+    <<: *runtime
+    build: !reset null
+    command: ["node","dist/src/worker.js"]
+    environment:
+      <<: *settings
+      NODE_OPTIONS: --network-family-autoselection-attempt-timeout=2000 --max-old-space-size=256
+  caddy:
+    image: caddy:2-alpine
+    logging: *logs
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      PUBLIC_DOMAIN: "${PUBLIC_DOMAIN:?Set a DNS hostname}"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  caddy_data:
+  caddy_config:

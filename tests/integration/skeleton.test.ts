@@ -1,3 +1,5 @@
+import { config } from '../../src/common/config.js';
+import { redis } from '../../src/common/redis.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../../src/app.js';
@@ -25,6 +27,24 @@ describe('M0 walking skeleton (real Postgres and Redis)', () => {
     const response = await app.inject({ method: 'GET', url: '/ready' });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ status: 'ready', postgres: 'up', redis: 'up' });
+  });
+
+  it('reports a missing production dispatch worker without failing process liveness', async () => {
+    const key = 'dispatch:worker:heartbeat';
+    const original = config.REQUIRE_WORKER_HEARTBEAT;
+    config.REQUIRE_WORKER_HEARTBEAT = true;
+    try {
+      await redis.del(key);
+      const missing = await app.inject('/ready');
+      expect(missing.statusCode).toBe(503);
+      expect(missing.json().worker).toBe('down');
+      expect((await app.inject('/health')).statusCode).toBe(200);
+      await redis.set(key,'ok','EX',30);
+      expect((await app.inject('/ready')).statusCode).toBe(200);
+    } finally {
+      config.REQUIRE_WORKER_HEARTBEAT = original;
+      await redis.del(key);
+    }
   });
 
   it('serves Swagger UI and OpenAPI JSON', async () => {

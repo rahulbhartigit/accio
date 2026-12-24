@@ -9,6 +9,8 @@ const pool = new pg.Pool({ ...postgresOptions(config.DATABASE_URL, true), max: 1
 async function migrate(): Promise<void> {
   const client = await pool.connect();
   try {
+    // Direct session (including on Neon). Serialize competing release jobs.
+    await client.query("SELECT pg_advisory_lock(hashtext('tomato-live:migrations'))");
     await client.query('CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())');
     const migrationDirectory = resolve(process.cwd(), 'migrations');
     const files = (await readdir(migrationDirectory)).filter((name) => /^\d+_[\w-]+\.sql$/.test(name)).sort();
@@ -30,7 +32,7 @@ async function migrate(): Promise<void> {
     }
     console.info(`Migrations complete (${files.length} found)`);
   } finally {
-    client.release();
+    client.release(true); // Destroy the session and release its advisory lock.
     await pool.end();
   }
 }

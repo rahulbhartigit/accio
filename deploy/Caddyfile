@@ -1,0 +1,4 @@
+{$PUBLIC_DOMAIN} {
+    # No access log containing EventSource query tokens. No response compression.
+    reverse_proxy api:3000
+}

@@ -40,17 +40,20 @@ async function scenario(orders,riders,lat) {
     FROM unnest($1::uuid[]) WITH ORDINALITY AS input(id,n)`,[ids,customer,restaurant,lat,groups]);
   const worker=createWindow(processDispatchBatch,8);
   const start=Date.now();
+  let saturatedAt;
   for(let i=0;i<orders;i+=8) {
+    if (i===riders*2) saturatedAt=Date.now();
     await Promise.all(ids.slice(i,i+8).map(id=>worker.submit(id)));
   }
   const ms=Date.now()-start;
+  const shortageMs=saturatedAt === undefined ? undefined : ms-(saturatedAt-start);
   const counts=(await db.query(`SELECT count(f.id)::int AS offered,
     count(*) FILTER (WHERE f.id IS NULL AND o.next_dispatch_at IS NOT NULL)::int AS queued,
     count(*) FILTER (WHERE o.shortage_minutes>0)::int AS shortage
     FROM orders o LEFT JOIN offers f ON f.order_id=o.id AND f.status='CREATED'
     WHERE o.customer_id=$1`,[customer])).rows[0];
   const state=await invariants();
-  console.log(JSON.stringify({phase,orders,riders,...counts,...state,ms,ordersPerSecond:Math.round(orders*1000/ms)}));
+  console.log(JSON.stringify({phase,orders,riders,...counts,...state,ms,shortageMs,ordersPerSecond:Math.round(orders*1000/ms)}));
   assert.deepEqual(state,{duplicates:0,over_capacity:0,load_drift:0});
   assert.equal(counts.offered+counts.queued,orders);
   assert.equal(counts.offered,Math.min(orders,riders*2));
@@ -58,6 +61,7 @@ async function scenario(orders,riders,lat) {
 }
 try {
   for (const [orders,riders,lat] of [[300,200,5],[500,100,6],[1000,100,7],[2000,500,8],[10000,2000,9]]) {
+    if (process.env.SHORTAGE_BENCH && orders>1000) break;
     await scenario(orders,riders,lat);
   }
 } finally {

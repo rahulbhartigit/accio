@@ -1,0 +1,92 @@
+name: Tomato Live
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'migrations/**'
+      - 'deploy/**'
+      - 'scripts/migrate.ts'
+      - 'scripts/activate-release.sh'
+      - 'scripts/send-release.sh'
+      - 'scripts/check-aws-release.sh'
+      - 'scripts/smoke.sh'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'docker-compose.yml'
+      - 'compose.aws.yml'
+      - 'compose.neon.yml'
+      - 'package*.json'
+      - 'tsconfig.json'
+      - '.github/workflows/tomato.yml'
+
+permissions:
+  contents: read
+concurrency:
+  group: tomato-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint && npm run typecheck && npm run build
+      - run: npm run test:services && npm test
+      - if: always()
+        run: npm run test:stop
+      - run: bash scripts/test-delivery.sh
+      - name: Package and exercise the production image
+        run: |
+          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          sh deploy/package.sh "$tag"
+          mv "dist/aws-$tag.tar.gz" release.tar.gz
+          sh scripts/check-aws-release.sh release.tar.gz
+      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ github.run_attempt }}
+          path: release.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy:
+    needs: verify
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'rahulbhartigit/accio'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-${{ github.run_attempt }}
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ fromJSON(vars.TOMATO_AWS).region }}
+          role-to-assume: ${{ fromJSON(vars.TOMATO_AWS).role }}
+          role-session-name: tomato-${{ github.run_id }}
+      - name: Deploy via Systems Manager and check public HTTPS
+        env:
+          BUCKET: ${{ fromJSON(vars.TOMATO_AWS).bucket }}
+          INSTANCE: ${{ fromJSON(vars.TOMATO_AWS).instance }}
+          DOMAIN: ${{ fromJSON(vars.TOMATO_AWS).domain }}
+        run: |
+          bash scripts/send-release.sh
+          BASE_URL="https://$DOMAIN" CHECK_FLOW=false sh scripts/smoke.sh

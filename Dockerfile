@@ -17,8 +17,9 @@ ENV NODE_OPTIONS=--network-family-autoselection-attempt-timeout=2000
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
-COPY --from=build /app/dist ./dist
+COPY --from=build /app/dist/src ./dist/src
+COPY --from=build /app/dist/scripts/migrate.js ./dist/scripts/migrate.js
 COPY migrations ./migrations
 USER node
 EXPOSE 3000
-CMD ["sh", "-c", "npm run migrate:compiled && npm start"]
+CMD ["sh", "-c", "npm run migrate:compiled && exec node dist/src/server.js"]

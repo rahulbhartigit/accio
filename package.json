@@ -33,6 +33,7 @@
     "benchmark:zones": "sh scripts/benchmark-recovery.sh zones",
     "benchmark:phase11": "sh scripts/benchmark-dispatch.sh phase11",
     "benchmark:stress": "sh scripts/benchmark-recovery.sh stress",
+    "benchmark:shortage": "sh scripts/benchmark-recovery.sh shortage",
     "benchmark:phase10": "sh scripts/benchmark-dispatch.sh phase10"
   },
   "dependencies": {

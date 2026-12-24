@@ -25,6 +25,7 @@ import { registerTrackingRoutes } from './modules/tracking/routes.js';
 
 export async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({
+    trustProxy: config.TRUST_PROXY_HOP ? (_address: string, hop: number) => hop === 0 : false,
     logger: {
       level: config.LOG_LEVEL,
       redact: {
@@ -82,7 +83,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     return payload;
   });
 
-  await app.register(cors, { origin: config.CORS_ORIGIN === '*' ? true : config.CORS_ORIGIN });
+  if (config.CORS_ORIGIN !== 'disabled') {
+    await app.register(cors, { origin: config.CORS_ORIGIN === '*' ? true : config.CORS_ORIGIN });
+  }
   await app.register(helmet, { contentSecurityPolicy: false });
   await registerOpenApi(app);
   await registerRateLimit(app);

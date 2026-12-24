@@ -26,20 +26,30 @@ if [ "${1:-}" = zones ]; then
   fixture=zones
   export DISPATCH_ZONES=2 H3_ENABLED=true DISPATCH_BATCH_ENABLED=true DISPATCH_STRATEGY=weighted_greedy OSRM_URL=''
 fi
-if [ "${1:-}" = stress ]; then
+if [ "${1:-}" = stress ] || [ "${1:-}" = shortage ]; then
   ref=4c57ffd
   prior=phase10
-  current=phase11
+  current=working-tree
   fixture=stress
   export DISPATCH_ZONES=1 H3_ENABLED=true DISPATCH_BATCH_ENABLED=true DISPATCH_STRATEGY=weighted_greedy OSRM_URL=''
   export OFFER_TTL_SECONDS=3600 RIDER_OFFLINE_THRESHOLD_SECONDS=3600 DISPATCH_ADAPTIVE_BATCH=true
 fi
+if [ "${1:-}" = shortage ]; then
+  ref=4215c0a
+  prior=phase11
+  export SHORTAGE_BENCH=true
+  phases="$prior $current $current $prior $prior $current"
+else
+  phases="$prior $current"
+fi
 sh scripts/prepare-baseline.sh "$ref" "$baseline"
-for phase in "$prior" "$current"; do
+(cd "$baseline" && npm run build)
+npm run build
+for phase in $phases; do
   root=$PWD
   if [ "$phase" = "$prior" ]; then root=$baseline; fi
   compose up -d --wait
-  (cd "$root" && npm run build && npm run migrate:compiled)
+  (cd "$root" && npm run migrate:compiled)
   node "scripts/benchmark-$fixture.mjs" "$root" "$phase"
   compose down -v
 done

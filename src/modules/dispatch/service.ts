@@ -1,3 +1,4 @@
+import { runFallbacks } from './fallback.js';
 import { checkInvariants } from '../operations/health.js';
 import { zoneFor } from './partitions.js';
 import { matchOrders, type MatchOrder } from './matching.js';
@@ -128,6 +129,7 @@ async function preview(order: OrderDispatchRow, now: number): Promise<MatchOrder
   const { rows } = await db.query<RiderStats>(riderStatsSql,[ids,order.id,round]);
   const ranked = rankRiders({lat:order.pickup_lat,lng:order.pickup_lng}, candidates, rows,
     sessions,radiusKm,now,roads,readyMs,{lat:order.dropoff_lat,lng:order.dropoff_lng});
+  if (!ranked.length) return { id:order.id, readyMs, candidates:[] };
   const free = new Map(rows.map(r => [r.id,r.capacity-r.active_load]));
   const hint = order.status === 'READY' ? await redis.get(prepKey(order.id)) : null;
   const hasRoad = ranked.some(r => r.source === 'road');
@@ -197,7 +199,7 @@ export async function processDispatchBatch(orderIds: string[]) {
   await Promise.all(chains.values());
   // Preserve the priority of matched orders. Then search again for free
   // slots from rejected combinations, stale plans or newly online riders.
-  for (const order of rows) if (retry.has(order.id)) await processDispatchJob(order.id);
+  if (retry.size) await runFallbacks(rows.filter(order => retry.has(order.id)), processDispatchJob);
 }
 
 export async function processDispatchJob(orderId: string, plan?: { riderId: string; version: number; size: number }): Promise<{
@@ -279,12 +281,12 @@ export async function processDispatchJob(orderId: string, plan?: { riderId: stri
     }
     const candidateIds = weighted ? ranked.map(r => r.id) : ids;
     const params = [candidateIds, orderId, round, weighted ? ranked.map(r => r.load) : null];
-    const claimed = await tx.query<{ id: string; active_load: number; capacity: number }>(
+    const claimed = candidateIds.length ? await tx.query<{ id: string; active_load: number; capacity: number }>(
       `SELECT r.id, r.active_load, r.capacity ${eligibility}
        ORDER BY c.position
        LIMIT 1 FOR UPDATE OF r SKIP LOCKED`,
       params,
-    );
+    ) : { rows: [] };
     const chosen = candidates.find((candidate) => candidate.riderId === claimed.rows[0]?.id);
 
     if (!chosen) {

@@ -1,5 +1,7 @@
 # Build Roadmap — Tomato Live (5-Day Time-Box)
 
+[Shortage recovery](DISPATCH_ROADMAP.md#shortage-handling-after-phase-11) preserves priority for overlapping fallback searches and lets independent areas progress concurrently.
+
 [Phase 11](DISPATCH_ROADMAP.md#phase-11--faster-rider-notification-and-load-testing) covers live rider offers, adaptive batching, local OSRM and [load tests](PHASE11_BENCHMARK.md).
 
 For the follow-up work, see the [Phase 6–10 dispatch plan](DISPATCH_ROADMAP.md), [strategy benchmark](DISPATCH_BENCHMARK.md), [Phase 7 comparison](PHASE7_BENCHMARK.md) and [Phase 8 recovery results](PHASE8_BENCHMARK.md). The [Phase 9 comparison](PHASE9_BENCHMARK.md) covers batch dispatch.

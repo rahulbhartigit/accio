@@ -1,5 +1,9 @@
 # Stage 2 Progress
 
+[AWS release](docs/DEPLOYMENT_PLAN.md) prepared locally. 168 tests passed. The packaged release passed local HTTPS, migration, disabled eval, backup restore and worker failure/recovery checks. Public EC2, DNS, TLS and external monitoring still need setup.
+
+Phase 11 committed as `4215c0a`. The [shortage fix](docs/SHORTAGE_BENCHMARK.md) reduced median first-pass time for 1,000 orders and 100 riders from 16.208 s to 3.179 s across three pairs. All 200 slots filled and 800 orders received retry deadlines in each run.
+
 Phase 11 adds rider SSE inboxes, adaptive matching windows, locally hosted road routing and overload benchmarks. [Measurements against Phase 10](docs/PHASE11_BENCHMARK.md) cover steady and burst traffic and first-pass reservations up to 10,000 orders. All 152 tests passed with the optional Monaco graph.
 
 Phase 10 committed as `4c57ffd`. The [post-phase review](docs/PROJECT_REVIEW.md) records zero npm audit findings after dependency upgrades, 145 passing tests and remaining deployment work.

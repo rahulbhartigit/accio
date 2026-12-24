@@ -114,3 +114,9 @@ Run against `https://<live-url>` in Stage 5:
 10. `PICKED_UP` -> `DELIVERED`.
 11. `POST /api/support/ask` -> grounded `200` answer.
 12. Quick burst against `/api/support/ask` to confirm `429` rate limit bonus live (optional flag `--check-rate-limit`).
+
+## Shortage regression
+
+Run `npm test -- tests/unit/dispatch-fallback.test.ts tests/integration/dispatch-race.test.ts` with the isolated test services. The unit cases use barriers to test independent starts, overlapping searches, radius changes, longitude wraparound and failure handling. The database test holds the first order lock and verifies only a distant retry can commit until release. A second test replays batches, checks a single delay, incentive, published event and retry job per order, then introduces new capacity and checks the oldest eligible order wins.
+
+Run `npm run benchmark:shortage` separately from load generators and the test suite. The [benchmark notes](SHORTAGE_BENCHMARK.md) explain the measured interval, workload and comparison order. Timing is reported separately from correctness so developer-machine load cannot make a unit test fail.

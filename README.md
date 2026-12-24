@@ -37,13 +37,15 @@ The API serves [Swagger UI](http://localhost:3000/docs), OpenAPI at `/docs/json`
 |---|---|---|
 | Development | Docker database `tomato`, host port 5433 | Local port 6381, database 0 |
 | Tests and simulator | Disposable `tomato_test`, host port 55432 | Separate server on port 56379 |
-| Deployment | Pooled Neon endpoint, direct endpoint for migrations | Deployment server, database 1 |
+| AWS demo | EC2 Docker PostgreSQL or paid Neon with direct migrations | Deployment server, database 1 |
 
 Host commands such as `npm run dev` and `npm run migrate` use the local `DATABASE_URL` in `.env`. Compose uses its internal service names. Neither local workflow polls Neon.
 
-## Neon deployment
+## AWS deployment
 
-Use the [deployment instructions](docs/DEPLOYMENT_PLAN.md#4-migrations--startup-order) on the deployment host. The explicit `compose.neon.yml` override maps the private `NEON_DATABASE_URL` to the application and disables local PostgreSQL. The deployment worker checks PostgreSQL every five seconds, so budget for active Neon compute while it runs. No records are copied between environments.
+For automatic deployment on pushes to main, follow the [one-time GitHub Actions setup](docs/CONTINUOUS_DEPLOYMENT.md).
+
+Follow the [AWS deployment and recovery guide](docs/DEPLOYMENT_PLAN.md) to package the API and worker, configure HTTPS, set a budget and test readiness. For the January demo, the default stack runs PostgreSQL and Redis privately on EC2. The optional `--neon` mode uses a separate Neon database. The five-second worker sweep keeps Neon compute active. No records are copied between environments.
 
 ## Key Endpoints
 
@@ -109,6 +111,8 @@ By default riders poll offers every 1.5 seconds and send GPS updates every 5 sec
 ### Live offers and routing
 
 Riders can subscribe to [their own offer stream](docs/API_CONTRACT.md#rider-offer-stream) at `GET /api/riders/:id/offers/stream`. Adaptive batching is enabled by default. See [Phase 11 settings and local OSRM setup](docs/DISPATCH_ROADMAP.md#phase-11--faster-rider-notification-and-load-testing). Run `npm run benchmark:phase11` for a paired end-to-end comparison or `npm run benchmark:stress` for first-pass overload through 10,000 orders. See [results and methodology](docs/PHASE11_BENCHMARK.md).
+
+Use `npm run benchmark:shortage` for three repeated comparisons with Phase 11. See [shortage results](docs/SHORTAGE_BENCHMARK.md) for first-pass throughput, capacity and retries.
 
 ### Dispatch operations
 
