@@ -64,7 +64,7 @@ sudo cat /opt/tomato-live/current/RELEASE
 
 Before first success there is no current symlink. Use the SSM command ID from Actions under Systems Manager → Run Command → Command history. Inspect `sudo docker ps -a` and DNS if initial HTTPS fails. If the instance fails startup or the on-host HTTPS check, it tries the previous application release and fails the job. A public-only smoke failure after that check reports failure and leaves the new version running. Check DNS and security group rules. To revert a bad commit, revert the change on main via a reviewed PR. Keep migrations backward compatible. Schema changes are never automatically reversed.
 
-Pre-release dumps live in /opt/tomato-live/backups. Arrange encrypted off-host copies, monitor disk use and rotate verified backups. For daily dumps add the following to sudo crontab -e after the first success.
+Pre-release dumps live in /opt/tomato-live/backups. Arrange encrypted off-host copies, monitor disk use and rotate verified backups. Use the [operations timers and AWS alerts](OPERATIONS.md) for automated backups. Only if the timers are absent, a local dump-only fallback in sudo crontab -e is
 
 ```cron
 15 2 * * * BACKUP_DIR=/opt/tomato-live/backups /bin/sh /opt/tomato-live/current/deploy/backup.sh

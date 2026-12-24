@@ -1,0 +1,19 @@
+#!/bin/bash
+set -eu
+cd /opt/tomato-live
+domain=$(sed -n 's/^PUBLIC_DOMAIN=//p' .env.aws)
+disk=$(df -P / | awk 'NR==2 {print $5+0}')
+mem=$(awk '/MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
+ok=1
+if ! curl --max-time 8 --resolve "$domain:443:127.0.0.1" -fsS "https://$domain/ready" | grep -q '"status":"ready"'; then
+  echo 'Readiness failed'; ok=0
+fi
+if [[ ! -f daily/verified ]] || (( $(date +%s) - $(stat -c %Y daily/verified) > 93600 )); then
+  echo 'No verified backup within 26 hours'; ok=0
+fi
+if ((disk >= 80 || mem < 100)); then ok=0; fi
+echo "healthy=$ok disk=$disk% memory_available=${mem}MiB"
+if [[ -s /etc/tomato-bucket ]]; then
+  /snap/bin/aws cloudwatch put-metric-data --namespace TomatoLive --metric-name HostHealthy --value "$ok" --region us-east-1
+fi
+exit $((1-ok))

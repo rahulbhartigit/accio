@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd /opt/tomato-live
+exec 9>.lock
+flock -w 600 9
+mkdir -p daily
+file=$(BACKUP_DIR="$PWD/daily" sh current/deploy/backup.sh)
+# Verify by restoring in a separate temporary database with no networking.
+verify=$(docker run --rm -d --network none --memory 384m -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16-alpine)
+trap 'docker stop -t 5 "$verify" >/dev/null' EXIT
+for i in {1..30}; do
+  if docker exec "$verify" pg_isready -h 127.0.0.1 -U postgres >/dev/null; then break; fi
+  sleep 1
+done
+docker exec -i "$verify" pg_restore -U postgres -d postgres --no-owner --no-privileges --exit-on-error < "$file"
+docker exec "$verify" psql -U postgres -Atc 'SELECT count(*) FROM schema_migrations; SELECT count(*) FROM orders;'
+sha256sum "$file" > "$file.sha256"
+touch daily/verified
+echo "Verified PostgreSQL restore: ${file##*/}"
+if [[ -s /etc/tomato-bucket ]]; then
+  bucket=$(cat /etc/tomato-bucket)
+  for f in "$file" "$file.sha256"; do
+    /snap/bin/aws s3 cp "$f" "s3://$bucket/daily/${f##*/}" --region us-east-1 --sse AES256 --checksum-algorithm SHA256 --only-show-errors
+  done
+  echo "Uploaded backup and checksum"
+fi
+find daily -maxdepth 1 -type f \( -name 'tomato-*.dump' -o -name 'tomato-*.dump.sha256' \) -mtime +7 -delete

@@ -1,0 +1,230 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Tomato Live single-host alarms, backups and account-wide USD budget in us-east-1
+Parameters:
+  Email:
+    Type: String
+    AllowedPattern: '[^ @]+@[^ @]+[.][^ @]+'
+  HostRoleName:
+    Type: String
+    Default: tomato-delivery-HostRole-iNd4qDvb7Jzw
+  Domain:
+    Type: String
+    Default: 3-85-197-99.sslip.io
+    AllowedPattern: '[a-z0-9][a-z0-9.-]*[.][a-z]{2,}'
+  CreateBudget:
+    Type: String
+    AllowedValues: ['yes','no']
+    Default: 'yes'
+Conditions:
+  WithBudget: !Equals [!Ref CreateBudget, 'yes']
+Resources:
+  Backups:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration: {Status: Enabled}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Status: Enabled
+            ExpirationInDays: 14
+            NoncurrentVersionExpirationInDays: 1
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
+  HostPermissions:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: TomatoLiveDailyBackupAndMetrics
+      Roles: [!Ref HostRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [s3:PutObject, s3:AbortMultipartUpload]
+            Resource: !Sub '${Backups.Arn}/daily/*'
+          - Effect: Allow
+            Action: cloudwatch:PutMetricData
+            Resource: '*'
+            Condition:
+              StringEquals: {cloudwatch:namespace: TomatoLive}
+  Topic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref Email
+  ProbeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: Observe
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Backups.Arn
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals: {cloudwatch:namespace: TomatoLive}
+  Probe:
+    Type: AWS::Lambda::Function
+    Properties:
+      Role: !GetAtt ProbeRole.Arn
+      Handler: index.handler
+      Runtime: python3.13
+      Timeout: 30
+      Environment:
+        Variables:
+          DOMAIN: !Ref Domain
+          BUCKET: !Ref Backups
+      Code:
+        ZipFile: |
+          import boto3, json, os, time, urllib.request
+          def handler(event, context):
+              ready = fresh = 0
+              try:
+                  url = 'https://' + os.environ['DOMAIN'] + '/ready'
+                  with urllib.request.urlopen(url, timeout=7) as r:
+                      ready = int(r.url == url and r.status == 200 and json.load(r)['status'] == 'ready')
+              except Exception:
+                  pass
+              try:
+                  pages = boto3.client('s3').get_paginator('list_objects_v2')
+                  files = {o['Key'] for page in pages.paginate(Bucket=os.environ['BUCKET'], Prefix='daily/')
+                           for o in page.get('Contents', []) if o['Size'] and time.time()-o['LastModified'].timestamp() < 93600}
+                  fresh = int(any(k.endswith('.dump') and k+'.sha256' in files for k in files))
+              except Exception:
+                  pass
+              metrics = {'PublicReady': ready, 'BackupFresh': fresh}
+              boto3.client('cloudwatch').put_metric_data(Namespace='TomatoLive',
+                  MetricData=[{'MetricName': k, 'Value': v} for k,v in metrics.items()])
+              return metrics
+  Schedule:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: rate(5 minutes)
+      Targets:
+        - Id: Probe
+          Arn: !GetAtt Probe.Arn
+  Invoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Probe
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Schedule.Arn
+  HostHealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Tomato Live HostHealthy failed or missing
+      Namespace: TomatoLive
+      MetricName: HostHealthy
+      Period: 60
+      Statistic: Maximum
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 4
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  PublicReadyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Tomato Live PublicReady failed or missing
+      Namespace: TomatoLive
+      MetricName: PublicReady
+      Period: 300
+      Statistic: Maximum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  BackupFreshAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Tomato Live BackupFresh failed or missing
+      Namespace: TomatoLive
+      MetricName: BackupFresh
+      Period: 300
+      Statistic: Maximum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  Budget:
+    Type: AWS::Budgets::Budget
+    Condition: WithBudget
+    Properties:
+      Budget:
+        BudgetName: TomatoLiveMonthlyAccountSpend
+        BudgetType: COST
+        BudgetLimit: {Amount: 30, Unit: USD}
+        TimeUnit: MONTHLY
+        CostTypes:
+          IncludeCredit: false
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 50
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref Email
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref Email
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref Email
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref Email
+Outputs:
+  BucketName:
+    Value: !Ref Backups
+  EnableOnEC2:
+    Value: !Sub "echo '${Backups}' | sudo tee /etc/tomato-bucket && sudo systemctl start tomato-backup.service && sudo systemctl start tomato-monitor.service"
+  ProbeFunction:
+    Value: !Ref Probe
+  AlertTopic:
+    Value: !Ref Topic

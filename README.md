@@ -4,6 +4,14 @@ Backend for restaurant order dispatch and live rider tracking. Built with Node 2
 
 See the [project review](docs/PROJECT_REVIEW.md) for dependency verification and release priorities.
 
+## Live deployment
+
+API base URL `https://3-85-197-99.sslip.io` · [Swagger UI](https://3-85-197-99.sslip.io/docs) · [OpenAPI JSON](https://3-85-197-99.sslip.io/docs/json)
+
+- [Health](https://3-85-197-99.sslip.io/health) checks the API process. [Readiness](https://3-85-197-99.sslip.io/ready) also checks PostgreSQL, Redis and the dispatch worker heartbeat.
+- [Dispatch dashboard](https://3-85-197-99.sslip.io/ops) requires an admin token for live data. After signing in through `POST /api/auth/login`, paste the token without the Bearer prefix and choose **Refresh snapshot**.
+- See [monitoring, backups and recovery](docs/OPERATIONS.md) and the [production read test](docs/OPERATIONS.md#production-read-test). Run simulators and benchmarks on an isolated stack.
+
 ## Architecture
 
 ```mermaid
