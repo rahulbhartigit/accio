@@ -90,6 +90,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   await registerOpenApi(app);
   await registerRateLimit(app);
   await registerHealthRoutes(app);
+  app.get('/', { schema: { hide: true } }, async (_request, reply) => reply.redirect('/docs'));
 
   registerAuthRoutes(app);
   registerOrderRoutes(app);

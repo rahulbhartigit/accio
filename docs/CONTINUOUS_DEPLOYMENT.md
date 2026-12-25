@@ -71,3 +71,9 @@ Pre-release dumps live in /opt/tomato-live/backups. Arrange encrypted off-host c
 ```
 
 Follow the [monitoring and recovery instructions](DEPLOYMENT_PLAN.md#keep-it-running) using the current path above. GitHub Actions minutes and S3 storage and requests can incur charges. The bucket expires release archives separately from database backups. For teardown disable the workflow, detach the profile, empty the release bucket and delete the stack after checking whether any other role depends on the provider. Follow the EC2 teardown checklist separately.
+
+## Evaluator proxy
+
+On hosts with `/opt/tomato-live/evaluation/enabled`, the release uses its packaged [edge overlay](../evaluation/edge.yml) and [Caddyfile](../evaluation/Caddyfile). This lets a production deployment update the HTTPS routes for both hostnames. The evaluator application, credentials and volumes remain in their separate Compose project. The [manual evaluator setup](../evaluation/enable.sh) uses the host copy of the proxy configuration when first enabling the evaluator.
+
+After deployment, check that the evaluator root redirects to `/docs` and that both hosts return 200 at `/ready`. See the [evaluation guide](EVALUATION.md) for a synthetic order test.

@@ -3,7 +3,7 @@ services:
   caddy:
     networks: [default, judge-edge]
     volumes:
-      - /opt/tomato-live/evaluation/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${EVAL_CADDYFILE:-./evaluation/Caddyfile}:/etc/caddy/Caddyfile:ro
 networks:
   judge-edge:
     external: true

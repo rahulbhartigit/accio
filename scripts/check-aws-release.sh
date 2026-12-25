@@ -20,6 +20,11 @@ sed -i "s/-p tomato-deploy/-p $project/;s/-f compose.aws.yml/-f compose.aws.yml 
 dc() { sh deploy/compose.sh "$@"; }
 cleanup() { dc down -v; cd /; rm -rf "$dir"; }
 trap cleanup EXIT
+# Validate the opt-in evaluator overlay without connecting to a real judge network.
+RELEASE=$(cat RELEASE) docker compose --env-file .env.aws -f docker-compose.yml -f compose.aws.yml -f evaluation/edge.yml config -q
+docker run --rm --network none -e PUBLIC_DOMAIN=localhost \
+  -v "$dir/evaluation/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine \
+  caddy validate --config /etc/caddy/Caddyfile
 sh deploy/start.sh
 dc exec -T caddy cat /data/caddy/pki/authorities/local/root.crt > ca.crt
 check() { curl -fsS --cacert ca.crt --resolve localhost:25443:127.0.0.1 "https://localhost:25443/$1"; }

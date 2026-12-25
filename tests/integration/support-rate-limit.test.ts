@@ -156,7 +156,9 @@ describe('M7 AI support, admin ops & B1 rate limiting bonus', () => {
     expect(injected.json().grounded_data.status).toBe('PLACED');
     expect(injected.json().answer).toContain('PLACED');
     expect(injected.json().answer).not.toContain('DELIVERED');
-    expect(injected.json().tools_used.length).toBeGreaterThan(0);
+    expect(injected.json().tools_used).toEqual([
+      'get_order_status', 'get_rider_location_and_eta', 'get_order_timeline', 'get_delay_signals',
+    ]);
 
     // Unknown order ID -> refuses to fabricate any status
     const unknown = await app.inject({

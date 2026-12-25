@@ -9,6 +9,8 @@ on:
       - 'src/**'
       - 'migrations/**'
       - 'deploy/**'
+      - 'evaluation/Caddyfile'
+      - 'evaluation/edge.yml'
       - 'scripts/migrate.ts'
       - 'scripts/activate-release.sh'
       - 'scripts/send-release.sh'

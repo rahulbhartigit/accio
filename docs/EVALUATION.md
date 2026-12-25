@@ -1,10 +1,10 @@
 # Tomato Live evaluation
 
-Submit `https://eval.3-85-197-99.sslip.io` as the API base URL. [Swagger UI](https://eval.3-85-197-99.sslip.io/docs) · [OpenAPI JSON](https://eval.3-85-197-99.sslip.io/docs/json) · [Readiness](https://eval.3-85-197-99.sslip.io/ready) · [Required contracts](API_CONTRACT.md#3-exact-test-hook-contracts-verbatim-from-brief).
+Use `https://eval.3-85-197-99.sslip.io` as the API base URL. For a browser demo, open [Swagger UI](https://eval.3-85-197-99.sslip.io/docs) · [OpenAPI JSON](https://eval.3-85-197-99.sslip.io/docs/json) · [Readiness](https://eval.3-85-197-99.sslip.io/ready) · [Required contracts](API_CONTRACT.md#3-exact-test-hook-contracts-verbatim-from-brief).
 
 Use only synthetic data. The sandbox allows public test account creation and signed mock payments with a known key. It shares an EC2 host and HTTPS proxy with the weighted production demo, but uses separate internal networks, storage, JWT credentials and worker queues. The sandbox runs its BullMQ consumer in the API process. HTTP handlers enqueue work and return without waiting for rider selection. Do not use production credentials here.
 
-[Postman walkthrough](#postman-walkthrough) · [Live SSE](#watch-live-tracking) · [Architecture diagrams](ARCHITECTURE.md) · [Verification evidence](#verification-evidence)
+[Postman walkthrough](#postman-walkthrough) · [Live SSE](#watch-live-tracking) · [Architecture diagrams](../ARCHITECTURE.md) · [Verification evidence](#verification-evidence)
 
 ## Run the checks
 

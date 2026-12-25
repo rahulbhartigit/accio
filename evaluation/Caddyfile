@@ -2,6 +2,7 @@
     reverse_proxy api:3000
 }
 eval.{$PUBLIC_DOMAIN} {
+    redir / /docs 302
     request_body {
         max_size 64KB
     }

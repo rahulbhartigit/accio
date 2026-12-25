@@ -38,6 +38,21 @@ describe('Eval actor hook (ENABLE_EVAL_ENDPOINTS flag)', () => {
     const { buildApp } = await import('../../src/app.js');
     const app: FastifyInstance = await buildApp();
     try {
+      const { paths } = (await app.inject('/docs/json')).json();
+      for (const [method, path] of [
+        ['post', '/api/eval/actors'],
+        ['post', '/api/orders'],
+        ['post', '/api/orders/{id}/status'],
+        ['get', '/api/orders/{id}'],
+        ['get', '/api/orders/{id}/track'],
+        ['post', '/api/riders/{id}/location'],
+        ['get', '/api/riders/{id}/offers'],
+        ['post', '/api/riders/{id}/offers/{offerId}/accept'],
+        ['post', '/api/payments/webhook'],
+        ['post', '/api/support/ask'],
+      ] as const) {
+        expect(paths[path]?.[method], method + ' ' + path).toBeDefined();
+      }
       const res = await app.inject({
         method: 'POST',
         url: '/api/eval/actors',

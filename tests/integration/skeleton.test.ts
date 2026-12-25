@@ -47,6 +47,12 @@ describe('M0 walking skeleton (real Postgres and Redis)', () => {
     }
   });
 
+  it('opens the public docs from the base URL without authentication', async () => {
+    const response = await app.inject('/');
+    expect(response.statusCode).toBe(302);
+    expect(response.headers.location).toBe('/docs');
+  });
+
   it('serves Swagger UI and OpenAPI JSON', async () => {
     const ui = await app.inject({ method: 'GET', url: '/docs' });
     const specification = await app.inject({ method: 'GET', url: '/docs/json' });

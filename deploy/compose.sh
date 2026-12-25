@@ -8,6 +8,6 @@ if [ "${1:-}" = "--neon" ]; then
   set -- -f compose.neon.yml "$@"
 fi
 if [ -f /opt/tomato-live/evaluation/enabled ]; then
-  set -- -f /opt/tomato-live/evaluation/edge.yml "$@"
+  set -- -f evaluation/edge.yml "$@"
 fi
 exec docker compose --env-file .env.aws -p tomato-deploy -f docker-compose.yml -f compose.aws.yml "$@"

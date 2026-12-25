@@ -8,6 +8,7 @@ sh evaluation/start.sh "${1:?supply a tomato-live image tag}"
 cd current
 export RELEASE=$(cat RELEASE)
 compose=(docker compose --env-file .env.aws -p tomato-deploy -f docker-compose.yml -f compose.aws.yml)
+export EVAL_CADDYFILE=/opt/tomato-live/evaluation/Caddyfile
 edge=(-f /opt/tomato-live/evaluation/edge.yml)
 domain=$(sed -n 's/^PUBLIC_DOMAIN=//p' .env.aws)
 [[ "$domain" =~ ^[a-zA-Z0-9.-]+$ ]]
