@@ -2,7 +2,7 @@
 
 Tomato Live assigns paid restaurant orders to riders and streams delivery progress to customers. A Fastify API validates requests, a BullMQ worker makes offers asynchronously, and PostgreSQL enforces assignment and capacity limits. Redis handles rider positions, queues and live updates.
 
-[Evaluator guide](docs/EVALUATION.md) · [Postman collection](postman/Tomato-Live.postman_collection.json) · [Architecture diagrams](docs/ARCHITECTURE.md) · [Requirements matrix](docs/REQUIREMENTS_MATRIX.md) · [API contract](docs/API_CONTRACT.md)
+[Evaluator guide](docs/EVALUATION.md) · [Postman collection](postman/Tomato-Live.postman_collection.json) · [Architecture diagrams](docs/ARCHITECTURE.md) · [Operations](docs/OPERATIONS.md) · [API contract](docs/API_CONTRACT.md)
 
 ## Automated evaluation
 
@@ -125,28 +125,20 @@ npm run evaluate -- simulate  # 300 orders over 120 seconds, 100 riders, DB chec
 
 By default riders poll offers every 1.5 seconds and send GPS updates every 5 seconds. Add `--stream-offers` to simulate instant inbox updates with polling fallback. Delivery spans pickup, halfway and dropoff updates. After order creation ends, the simulator allows up to 75 seconds for pending deliveries. Adjust this with `--drain-sec` for smaller fleets. Check `SIMULATOR_SUMMARY.passed` and the process exit code. Unexpected rate limits, failed requests, unfinished orders, tracking failures and invariant violations fail the run.
 
-### Live offers and routing
+### Dispatch and routing
 
-Riders can subscribe to [their own offer stream](docs/API_CONTRACT.md#rider-offer-stream) at `GET /api/riders/:id/offers/stream`. Weighted dispatch uses adaptive batching by default. The evaluator disables batching. See [Phase 11 settings and local OSRM setup](docs/DISPATCH_ROADMAP.md#phase-11--faster-rider-notification-and-load-testing). Run `npm run benchmark:phase11` for a paired end-to-end comparison or `npm run benchmark:stress` for first-pass overload through 10,000 orders. See [results and methodology](docs/PHASE11_BENCHMARK.md).
+The evaluator uses `nearest_available`. The production demo uses weighted matching. See [dispatch settings and road routing](docs/ARCHITECTURE.md#dispatch-settings) and the [rider offer stream](docs/API_CONTRACT.md#rider-offer-stream).
 
-Use `npm run benchmark:shortage` for three repeated comparisons with Phase 11. See [shortage results](docs/SHORTAGE_BENCHMARK.md) for first-pass throughput, capacity and retries.
+For a local strategy comparison run `npm run benchmark:dispatch`. The [evaluation guide](docs/EVALUATION.md#verification-evidence) records the 300-order test results and limitations.
 
-### Dispatch operations
+### Repository layout
 
-Open `/ops` with an admin token for live dispatch metrics, the H3 capacity map and allocation history by order. Phase 10 keeps one queue by default. See [partition settings and rollout](docs/DISPATCH_ROADMAP.md#implementation-and-rollout) before enabling dedicated workers. Run `npm run benchmark:phase10` for the larger fleet and `npm run benchmark:zones` for a worker outage. See the [Phase 9 comparison](docs/PHASE10_BENCHMARK.md).
-
-### Advanced matching
-
-Phase 9 batches competing paid READY orders, checks combined trips and updates ETAs during rider shortages. Set `DISPATCH_BATCH_ENABLED=false` on the worker for greedy selection. See [the worker settings](docs/DISPATCH_ROADMAP.md#phase-9--advanced-matching) and [the Phase 8 comparison](docs/PHASE9_BENCHMARK.md). Use `npm run benchmark:phase9` for bursts or `npm run benchmark:matching` for constrained supply.
-
-### Reliability and recovery
-
-Phase 8 adds a transactional order outbox, replayable sampled GPS history and a rider dropout watchdog. Admins can inspect open incidents at `GET /api/admin/delivery-alerts`. See [recovery settings and deployment](docs/DISPATCH_ROADMAP.md#phase-8--reliability-and-recovery) and [benchmark results](docs/PHASE8_BENCHMARK.md). Run `npm run benchmark:phase8` for the load comparison or `npm run benchmark:recovery` for fault injection on disposable services.
-
-### Dispatch and location quality
-
-Phase 7 validates GPS movement, uses H3 with Redis GEO fallback, and checks food wait and detour limits. The worker uses local distance estimates until you configure a trusted OSRM Table endpoint via `OSRM_URL`. See [configuration and rollout](docs/DISPATCH_ROADMAP.md#phase-7--geospatial-intelligence) and [the Phase 6 versus Phase 7 benchmark](docs/PHASE7_BENCHMARK.md). Run `npm run benchmark:phase7` with Git history available.
-
-Dispatch uses `weighted_greedy` by default. Set `DISPATCH_STRATEGY=nearest_available` to restore distance ordering. See the [Phase 6–10 plan and scoring rules](docs/DISPATCH_ROADMAP.md) and run `npm run benchmark:dispatch` to [compare both strategies](docs/DISPATCH_BENCHMARK.md) on disposable Docker services.
-
-See [`docs/`](docs/) for detailed contracts, architecture diagrams, dispatch invariants, and test strategy.
+| Path | Purpose |
+|---|---|
+| [src/modules](src/modules/) | Order, payment, dispatch, tracking and support code |
+| [migrations](migrations/) | PostgreSQL schema and constraints |
+| [tests](tests/) and [scripts](scripts/) | Regression tests, simulator and release checks |
+| [docker-compose.yml](docker-compose.yml) | Default local stack |
+| [compose](compose/) | Test services, AWS, Neon and optional OSRM routing |
+| [deploy](deploy/) and [evaluation](evaluation/) | Production releases and the isolated evaluator |
+| [postman](postman/) | Runnable collection and public environment |

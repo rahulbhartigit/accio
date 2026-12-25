@@ -6,7 +6,7 @@ mode=${1:-smoke}
 case "$mode" in smoke|serve|simulate) ;; *) echo 'Usage: npm run evaluate -- [smoke|serve|simulate]' >&2; exit 2;; esac
 export TEST_PG_PORT=55436 TEST_REDIS_PORT=56383
 project="tomato-evaluation-$$"
-compose() { docker compose --env-file /dev/null -p "$project" -f compose.test.yml "$@"; }
+compose() { docker compose --env-file /dev/null -p "$project" -f compose/compose.test.yml "$@"; }
 cleanup() {
   if [ -n "${pid:-}" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi
   compose down -v

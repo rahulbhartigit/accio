@@ -9,7 +9,7 @@ export ENABLE_EVAL_ENDPOINTS=true RATE_LIMIT_ENABLED=true LLM_PROVIDER=none
 export RUN_WORKER_IN_PROCESS=false LOG_LEVEL=silent HOST=127.0.0.1 PORT=${BENCH_PORT:-23456}
 base=http://127.0.0.1:$PORT
 project="tomato-benchmark-$$"
-compose() { docker compose --env-file /dev/null -p "$project" -f compose.test.yml "$@"; }
+compose() { docker compose --env-file /dev/null -p "$project" -f compose/compose.test.yml "$@"; }
 cleanup() {
   for pid in ${api:-} ${worker:-} ${fixture:-}; do kill "$pid" 2>/dev/null || true; wait "$pid" || true; done
   api= worker= fixture=

@@ -95,7 +95,7 @@ Must include **`id`**, **`status`**, and **`total`** (exact brief requirement).
 
 #### `POST /api/orders` (Role: `customer`)
 - Required header: `Idempotency-Key: <non-empty string, max 128 chars>`.
-- Body (supports either `items` OR explicit `total` for simple automated clients — see `RISKS_AND_ASSUMPTIONS.md` A1):
+- Body (supports either `items` OR explicit `total` for simple automated clients):
   ```json
   {
     "restaurant_id": "uuid",
@@ -120,7 +120,7 @@ Must include **`id`**, **`status`**, and **`total`** (exact brief requirement).
 
 #### `POST /api/orders/:id/status` (Roles: per transition table below)
 - Body: `{ "status": "ACCEPTED"|"READY"|"PICKED_UP"|"DELIVERED"|"CANCELLED", "reason"?: string }`
-- Allowed transitions & roles (authoritative detail in `STATE_MACHINE.md`):
+- Allowed transitions & roles (see the [state machine](../src/modules/orders/state-machine.ts)):
   - `PLACED -> ACCEPTED`: `restaurant` (own order) or `admin`. **Requires `payment_status = 'SUCCEEDED'`** else `409 PAYMENT_REQUIRED`.
   - `ACCEPTED -> READY`: `restaurant` (own order) or `admin`. Enqueues `dispatch-order`.
   - `READY -> PICKED_UP`: `rider` (`assigned_rider_id === sub`) or `admin`.
@@ -134,7 +134,7 @@ Must include **`id`**, **`status`**, and **`total`** (exact brief requirement).
 #### `POST /api/riders/:id/location` (Roles: `rider` own `:id`, `admin`)
 - Example body `{ "lat": 28.6139, "lng": 77.209, "heading": 90, "speed_kmh": 25, "sequence": 42, "accuracy_m": 8 }`. Only latitude and longitude are required initially. Redis GEO supports latitudes within ±85.05112878 and longitude within ±180. Heading ranges from 0 to 360.
 - Optional `timestamp` accepts ISO 8601 with timezone or Unix seconds or milliseconds. Omit it for server receipt time. Explicit timestamps must increase. Once a sequence is sent, continue sending increasing nonnegative safe integers until heartbeat expiry.
-- Invalid fixes yield HTTP 400. See [GPS thresholds](DISPATCH_ROADMAP.md#phase-7--geospatial-intelligence). A single Redis script validates each fix and updates position, heartbeat and spatial indexes. Only accepted fixes trigger ETA, history and tracking work.
+- Invalid fixes yield HTTP 400. See [GPS validation](../src/modules/locations/spatial.ts). A single Redis script validates each fix and updates position, heartbeat and spatial indexes. Only accepted fixes trigger ETA, history and tracking work.
 - `200`: `{ "rider_id": "uuid", "status": "OK", "online": true, "active_orders_updated": 1 }`
 - Errors: `400`, `401`, `403 FORBIDDEN`.
 

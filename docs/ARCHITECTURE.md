@@ -1,6 +1,6 @@
 # Tomato Live architecture
 
-[Run a delivery](EVALUATION.md) · [API contract](API_CONTRACT.md) · [Dispatch settings and benchmarks](DISPATCH_ROADMAP.md) · [Operations](OPERATIONS.md)
+[Run a delivery](EVALUATION.md) · [API contract](API_CONTRACT.md) · [Dispatch settings](#dispatch-settings) · [Operations](OPERATIONS.md)
 
 ## Deployment boundaries
 
@@ -113,3 +113,27 @@ flowchart LR
 | Redis loses positions | Fresh pings repopulate location indexes. Dispatch and live updates depend on Redis availability. |
 | Optional road routing is unavailable | [Routing](../src/modules/dispatch/routing.ts) uses distance estimates. |
 | EC2 or database failure | Follow the [backup and restore runbook](OPERATIONS.md). The public evaluator is disposable. |
+
+## Dispatch settings
+
+The evaluator orders eligible candidates by distance. The weighted worker considers ETA, load, detour, idle time, acceptance and location freshness. It can group competing orders in a short window and checks combined trips against capacity, detour and food-wait limits. See [scoring](../src/modules/dispatch/scoring.ts), [trip checks](../src/modules/dispatch/itinerary.ts) and [defaults](../src/common/config.ts).
+
+Use `DISPATCH_STRATEGY=nearest_available` and `DISPATCH_BATCH_ENABLED=false` for evaluator behavior. Keep one queue unless workers cover all configured zones. The default worker zone of `-1` covers all zones. The admin dashboard at `/ops` shows capacity, metrics and allocation history.
+
+### Optional road routing
+
+From the repository root, prepare a regional OpenStreetMap extract in a fresh directory. The worker uses the OSRM service on the Compose network.
+
+```sh
+export OSRM_DATA_DIR="$PWD/.osrm/region"
+sh scripts/prepare-osrm.sh /path/to/region.osm.pbf
+docker compose -f docker-compose.yml -f compose/compose.osrm.yml -f compose/compose.routing.yml up -d --build --wait
+```
+
+For the standalone Monaco integration test, prepare a Monaco extract instead and set `OSRM_DATA_DIR` to its directory. Stop any other service on port 5001 first.
+
+```sh
+docker compose --project-directory . -p tomato-osrm -f compose/compose.osrm.yml up -d
+npm run test:osrm
+docker compose --project-directory . -p tomato-osrm -f compose/compose.osrm.yml down
+```

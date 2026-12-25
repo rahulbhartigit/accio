@@ -9,7 +9,8 @@ mkdir -p dist
 mkdir "$dir"
 docker build --platform linux/amd64 -t "tomato-live:$release" .
 docker save -o "$dir/image.tar" "tomato-live:$release"
-cp docker-compose.yml compose.aws.yml compose.neon.yml "$dir/"
+# Keep the extracted release layout compatible with installed EC2 scripts.
+cp docker-compose.yml compose/compose.aws.yml compose/compose.neon.yml "$dir/"
 mkdir "$dir/deploy"
 cp deploy/Caddyfile deploy/*.sh "$dir/deploy/"
 printf '%s\n' "$release" >"$dir/RELEASE"
