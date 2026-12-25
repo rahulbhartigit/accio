@@ -22,9 +22,14 @@ tar -xzf release.tar.gz -C '$id'
 rm release.tar.gz
 REMOTE
 )
-command+=$'\n'"bash -s -- '$id' '$DOMAIN' <<'ACTIVATE'
+# Docker Compose can read stdin during backup. Give Bash a script file and
+# require the release pointer to change before SSM can report success.
+command+=$'\n'"cat > '$id/activate-release.sh' <<'ACTIVATE'
 $(cat scripts/activate-release.sh)
-ACTIVATE"
+ACTIVATE
+bash '$id/activate-release.sh' '$id' '$DOMAIN' </dev/null
+test \"\$(readlink current)\" = '$id'
+test \"\$(cat current/RELEASE)\" = '$id'"
 params=$(jq -cn --arg cmd "$command" '{commands:[$cmd],executionTimeout:["900"]}')
 cid=$(aws ssm send-command --document-name AWS-RunShellScript --instance-ids "$INSTANCE" \
   --timeout-seconds 120 --parameters "$params" --query Command.CommandId --output text)

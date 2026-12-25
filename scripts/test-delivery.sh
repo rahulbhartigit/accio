@@ -9,7 +9,8 @@ mkdir bin package package/deploy
 export PATH="$tmp/bin:$PATH" FIXTURE="$tmp"
 export AWS_REGION=us-east-1 DOMAIN=example.org INSTANCE=i-test BUCKET=test-releases
 export GITHUB_SHA=0123456789012345678901234567890123456789 GITHUB_RUN_ID=12
-ln -s "$repo/scripts" scripts
+mkdir scripts
+cp "$repo"/scripts/{send-release,activate-release}.sh scripts/
 cp "$repo/deploy/init.sh" package/deploy/
 cat > bin/aws <<'AWS'
 #!/bin/bash
@@ -26,7 +27,8 @@ case "$1 $2" in
 esac
 AWS
 echo 'echo start-$(cat "$(dirname "$0")/../RELEASE") >> "$FIXTURE/log"' > package/deploy/start.sh
-echo 'echo backup >> "$FIXTURE/log"' > package/deploy/backup.sh
+# Model docker compose exec -T draining its inherited standard input.
+echo 'echo backup >> "$FIXTURE/log"; cat >/dev/null' > package/deploy/backup.sh
 printf '%s\n' '#!/bin/sh' 'echo "{\"status\":\"ready\"}"' > bin/curl
 printf '%s\n' '#!/bin/sh' 'exit 0' > bin/docker
 printf '%s\n' '#!/bin/sh' 'exit 0' > bin/sleep
@@ -59,4 +61,9 @@ prepare 3
 if sh command.sh; then exit 1; fi
 test "$(readlink host/current)" = "$second"
 printf '%s\n' "start-$first" backup "start-$second" backup "start-$tag" "start-$second" | diff - log
+# Simulate a truncated activation that exits zero without switching releases.
+echo 'exit 0' > scripts/activate-release.sh
+prepare 4
+if sh command.sh; then exit 1; fi
+test "$(readlink host/current)" = "$second"
 echo 'Delivery tests passed'
